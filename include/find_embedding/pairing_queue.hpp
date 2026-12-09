@@ -14,6 +14,7 @@
 
 #pragma once
 #include <stdexcept>
+#include <type_traits>
 namespace find_embedding {
 
 class min_heap_tag {};
