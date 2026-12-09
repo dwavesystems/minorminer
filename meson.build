@@ -2,7 +2,7 @@ project(
     'minorminer',
     'c', 'cpp', 'cython',
     default_options: [
-        'cpp_std=c++17',
+        'cpp_std=c++23',
         'buildtype=release',
         'b_ndebug=if-release',  # add -DNDEBUG when building for "release", which we do by default
         'b_vscrt=mt',  # statically link the MSVC runtime (/MT), so the wheels don't need its DLLs
@@ -31,11 +31,6 @@ add_project_arguments(c.get_supported_arguments('-fno-strict-overflow'), languag
 add_project_arguments(cpp.get_supported_arguments('-fno-strict-overflow'), language: 'cpp')
 if get_option('buildtype') == 'release'
     add_project_arguments(cpp.get_supported_arguments('-Ofast', '-g1'), language: 'cpp')
-endif
-
-if cpp.get_id() == 'msvc' and get_option('buildtype') == 'release'
-    add_project_arguments('/GL', language: ['c', 'cpp'])
-    add_project_link_arguments('/LTCG', language: ['c', 'cpp'])
 endif
 
 threads_dep = dependency('threads')
