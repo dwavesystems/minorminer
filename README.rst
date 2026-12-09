@@ -75,8 +75,7 @@ and then install with `pip`.
     pytest tests
 
 For development, an editable install rebuilds the extensions when you import
-``minorminer`` after a change. It needs the build tools installed first
-(``pip install --group`` needs pip 25.1 or later).
+``minorminer`` after a change. It needs the build tools installed first.
 
 .. code-block:: bash
 
