@@ -81,7 +81,6 @@ glasgow_dep = declare_dependency(
         'external/glasgow-subgraph-solver/gss/formats/input_graph.cc',
         'external/glasgow-subgraph-solver/gss/formats/graph_file_error.cc',
     ),
-    compile_args: ['-DUSE_PORTABLE_SNIPPETS_BUILTIN'],
     dependencies: [threads_dep],
 )
 
