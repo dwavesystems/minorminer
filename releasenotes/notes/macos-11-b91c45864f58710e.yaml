@@ -1,0 +1,3 @@
+---
+upgrade:
+  - Drop support for macOS versions before 11.0.
