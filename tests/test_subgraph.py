@@ -112,6 +112,15 @@ class TestSubgraph(unittest.TestCase):
         emb = subgraph.find_subgraph(source, target, timeout=2)
         self.assertEqual(emb, {})
 
+    def test_invalid_labels(self):
+        # Glasgow rejects labels with whitespace or characters other
+        # than printable ASCII
+        g = nx.path_graph(3)
+        with self.assertRaisesRegex(RuntimeError, "vertex label"):
+            subgraph.find_subgraph(g, g, node_labels=({0: "a b"}, {}))
+        with self.assertRaisesRegex(RuntimeError, "edge label"):
+            subgraph.find_subgraph(g, g, edge_labels=({(0, 1): "a b"}, {}))
+
     def test_noninjective(self):
         # find a 2-coloring of Chimera!
         source = dwave.graphs.chimera_graph(4)
