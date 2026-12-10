@@ -1,0 +1,3 @@
+---
+other:
+  - Build the subgraph solver from the upstream Glasgow Subgraph Solver rather than a fork.
