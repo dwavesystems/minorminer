@@ -77,6 +77,7 @@ def candidate_windows(
             short side. ``0`` generates square windows only.
         seed: Seed for the shuffle, so the order is reproducible. ``None`` leaves the windows
             unshuffled, in order of size and then start position.
+
     Returns:
         The windows, in a seeded random order if ``seed`` is given, otherwise by size and
         then start position; empty if no window can reach ``min_size``.
