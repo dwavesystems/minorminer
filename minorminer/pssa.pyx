@@ -102,10 +102,66 @@ def _as_graph(G):
     index = {v: i for i, v in enumerate(labels)}
     return labels, index, [(index[e[0]], index[e[1]]) for e in edges]
 
-
 def topology_partition(T):
-    # stub to be implemented by human
-    return [[*T]]
+    """Partition the qubits of a hardware graph graph by orientation.
+
+    This is used to provide "guide lines" for the pssa algorithm, inducing it
+    to consider odd and external edges for its "shift" moves.
+
+    Args:
+        T (NetworkX Graph):
+            A graph produced by :func:`dwave.graphs.chimera_graph`,
+            :func:`dwave.graphs.pegasus_graph` or :func:`dwave.graphs.zephyr_graph`
+            (possibly with nodes or edges removed). The family, shape and
+            labeling are read from ``T.graph``.
+
+    Returns:
+        list[list]: Two lists of nodes of ``T``, the qubits of orientation 0 and 1.
+
+    Raises:
+        ValueError: If ``T`` is not a recognized Chimera, Pegasus or Zephyr graph.
+    """
+    import dwave.graphs as dg
+
+    family = T.graph.get("family")
+    labels = T.graph.get("labels")
+    if family == "chimera":
+        m, n, t = T.graph["rows"], T.graph["columns"], T.graph["tile"]
+        if labels == "coordinate":      # (i, j, u, k)
+            part = lambda q: q[2]
+        elif labels == "int":
+            to_coord = dg.chimera_coordinates(m, n, t).linear_to_chimera
+            part = lambda q: to_coord(q)[2]
+        else:
+            raise ValueError(f"unsupported chimera labeling {labels!r}")
+    elif family == "pegasus":
+        m = T.graph["rows"]
+        if labels == "coordinate":      # (u, w, k, z)
+            part = lambda q: q[0]
+        elif labels == "nice":          # (t, y, x, u, k)
+            part = lambda q: q[3]
+        elif labels == "int":
+            to_coord = dg.pegasus_coordinates(m).linear_to_pegasus
+            part = lambda q: to_coord(q)[0]
+        else:
+            raise ValueError(f"unsupported pegasus labeling {labels!r}")
+    elif family == "zephyr":
+        m, t = T.graph["rows"], T.graph["tile"]
+        if labels == "coordinate":      # (u, w, k, j, z)
+            part = lambda q: q[0]
+        elif labels == "int":
+            to_coord = dg.zephyr_coordinates(m, t).linear_to_zephyr
+            part = lambda q: to_coord(q)[0]
+        else:
+            raise ValueError(f"unsupported zephyr labeling {labels!r}")
+    else:
+        raise ValueError("T is not a Chimera, Pegasus or Zephyr graph from dwave.graphs "
+                         f"(T.graph['family'] is {family!r})")
+
+    partition = [[], []]
+    for q in T:
+        partition[part(q)].append(q)
+    return partition
 
 def find_embedding(S, T, *, partition=None, random_seed=None, steps=None, steps_per_node=500,
                    t0=0.5, t1=0.125, decay=0.3, degree_weighted=True, p_any=(0.095, 0.487),
