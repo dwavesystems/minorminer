@@ -35,6 +35,9 @@ by the embedding.  Two varieties of "move" are made: swaps, and shifts.
   chain if unoccupied, or steals it from another chain if that would not empty
   or disconnect that other chain.
 
+In the shift move, guide edges are preferred earlier in the anneal according to
+the default parameters.
+
 Finally, there is a cleanup phase wherein unneccessary target nodes are removed
 and unrealzied edges are attempted.
 
@@ -70,9 +73,10 @@ cdef extern from "../include/pssa/pssa.hpp" namespace "pssa_embedding" nogil:
         uint64_t steps_per_node
         double p_any0
         double p_any1
+        double p_swap0
+        double p_swap1
         double t0
         double t1
-        double decay
         cbool terminal_search
         uint64_t seed
         vector[vector[int]] target_partition
@@ -187,8 +191,9 @@ def topology_partition(T):
     return partition
 
 def find_embedding(S, T, *, partition=None, random_seed=None, steps=None, steps_per_node=500,
-                   t0=0.5, t1=0.125, decay=0.3, degree_weighted=True, p_any=(0.095, 0.487),
-                   terminal_search=True, forest_guide=True, timeout=None, return_faulty=False, return_info=False):
+                   temp=(1, 0.05), degree_weighted=True, p_any=(0.095, 0.487), 
+                   p_swap=(0.25, 0.5), terminal_search=True, forest_guide=True, timeout=None,
+                   return_faulty=False, return_info=False):
     """Find a minor embedding of ``S`` in ``T`` by swap-shift annealing.
 
     https://arxiv.org/pdf/2004.03819
@@ -228,6 +233,10 @@ def find_embedding(S, T, *, partition=None, random_seed=None, steps=None, steps_
         p_any (tuple, optional, default=(0.095, 0.487)):
             Probability that a shift may go to any neighbor in ``T`` rather
             than along the guide, at the start and end of annealing.
+
+        p_swap (tuple, optional, default=(0.25, 0.5)):
+            Probability that a swap move is attempted (otherwise, do a shift),
+            at the start and end of annealing.
 
         terminal_search (bool, optional, default=True):
             Run the final cleanup and relink step.
@@ -309,9 +318,8 @@ def find_embedding(S, T, *, partition=None, random_seed=None, steps=None, steps_
     params.steps = 0 if steps is None else steps
     params.steps_per_node = int(steps_per_node)
     params.p_any0, params.p_any1 = p_any
-    params.t0 = t0
-    params.t1 = t1
-    params.decay = decay
+    params.p_swap0, params.p_swap1 = p_swap
+    params.t0, params.t1 = temp
     params.terminal_search = terminal_search
     params.forest_guide = forest_guide
     params.seed = random.getrandbits(64) if random_seed is None else random_seed

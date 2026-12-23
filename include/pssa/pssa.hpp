@@ -55,9 +55,15 @@ struct pssa_parameters {
     uint64_t steps_per_node = 500;
     double p_any0 = 0.095;
     double p_any1 = 0.487;
-    double t0 = 0.5;
-    double t1 = 0.125;
-    double decay = 0.3;
+    double p_swap0 = 0.25;
+    double p_swap1 = 0.5;
+
+    // Annealing temperature, in units of edges: a move that loses d >= 1 source edges is accepted with
+    // probability exp(-d / temperature).  The temperature falls geometrically from t0 at the start of
+    // the schedule to t1 at its end.  Above about 1 nearly every move is accepted; below about 0.08
+    // only moves that lose nothing matter.  0 < t1 <= t0.
+    double t0 = 1.0;
+    double t1 = 0.05;
     bool terminal_search = true;
     uint64_t seed = 1;
     std::vector<std::vector<int>> target_partition;
@@ -424,7 +430,8 @@ private:
             } else frac = elapsed_time / params.timeout;
             double temp = temperature(frac);
             double p_any = params.p_any0 + (params.p_any1 - params.p_any0) * frac;
-            bool accepted = rng.uniform() < 1.0-frac ? shift_step(temp, p_any) : swap_step(temp);
+            double p_swap = params.p_swap0 + (params.p_swap1 - params.p_swap0) * frac;
+            bool accepted = rng.uniform() < p_swap ? swap_step(temp) : shift_step(temp, p_any);
             if (accepted) {
                 ++ result.accepted;
                 if (energy > best) best = energy, best_state = owner;            
