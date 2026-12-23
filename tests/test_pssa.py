@@ -15,6 +15,11 @@
 """Smoke tests for minorminer.pssa."""
 
 import _thread
+import json
+import math
+import os
+import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -200,6 +205,286 @@ class TestTimeoutAndInterrupt(unittest.TestCase):
         self.assertEqual(info["stopped"], "interrupt")
         self.assertEqual(set(chains), set(self.S))
         self.assertTrue(pssa.find_embedding(nx.path_graph(3), nx.path_graph(6), random_seed=1))
+
+
+def without_loops(G):
+    """A copy of a graph or edge list with its self-loops removed, for verify_embedding."""
+    if hasattr(G, "nodes"):
+        H = nx.Graph(G)
+        H.remove_edges_from(list(nx.selfloop_edges(H)))
+        return H
+    return [e for e in G if e[0] != e[1]]
+
+
+class TestSchedule(unittest.TestCase):
+    S, T = nx.complete_graph(30), dwave.graphs.chimera_graph(3)     # does not fit
+    HUGE = 10 ** 12
+
+    def run_hard(self, **kwargs):
+        kwargs.setdefault("steps", self.HUGE)
+        return pssa.find_embedding(self.S, self.T, random_seed=1, return_faulty=True,
+                                   return_info=True, **kwargs)
+
+    def test_step_count_is_exact(self):
+        # polling for interrupts must not change how many steps are taken
+        for steps in (1, 100, 2000, 4096, 4097, 10000):
+            with self.subTest(steps=steps):
+                _, _, info = self.run_hard(steps=steps)
+                self.assertEqual(info["steps_run"], steps)
+                self.assertIsNone(info["stopped"])
+
+    def test_step_count_with_a_generous_timeout(self):
+        _, _, info = self.run_hard(steps=10000, timeout=1000)
+        self.assertEqual(info["steps_run"], 10000)
+        self.assertIsNone(info["stopped"])        # finishing the steps is not a timeout
+
+    def test_timeout_with_steps(self):
+        t = time.monotonic()
+        _, _, info = self.run_hard(timeout=0.4)
+        self.assertGreaterEqual(time.monotonic() - t, 0.4)
+        self.assertLess(time.monotonic() - t, 5)
+        self.assertEqual(info["stopped"], "timeout")
+        self.assertEqual(info["steps_run"] % 4096, 0)     # polled every check_every steps
+
+    def test_schedule_stretches_over_the_timeout(self):
+        t = time.monotonic()
+        _, _, info = self.run_hard(steps=None, steps_per_node=0, timeout=0.5)
+        elapsed = time.monotonic() - t
+        self.assertGreaterEqual(elapsed, 0.5)
+        self.assertLess(elapsed, 5)
+        self.assertEqual(info["stopped"], "timeout")
+        self.assertGreater(info["steps_run"], 4096)
+
+    def test_stretched_schedule_stops_when_solved(self):
+        S, T = nx.path_graph(4), nx.path_graph(8)
+        t = time.monotonic()
+        emb, ok, info = pssa.find_embedding(S, T, random_seed=1, steps_per_node=0, timeout=30,
+                                            return_faulty=True, return_info=True)
+        self.assertLess(time.monotonic() - t, 5)
+        self.assertTrue(ok)
+        self.assertIsNone(info["stopped"])
+        self.assertTrue(verify_embedding(emb, S, T))
+
+    def test_need_a_limit(self):
+        for timeout in (None, 0):
+            with self.subTest(timeout=timeout):
+                with self.assertRaises(ValueError):
+                    pssa.find_embedding(nx.path_graph(3), nx.path_graph(6),
+                                        steps_per_node=0, timeout=timeout)
+
+    def test_interrupt_in_a_stretched_schedule(self):
+        timer = threading.Timer(0.3, _thread.interrupt_main)
+        timer.start()
+        try:
+            t = time.monotonic()
+            _, _, info = self.run_hard(steps=None, steps_per_node=0, timeout=60)
+        finally:
+            timer.cancel()
+        self.assertLess(time.monotonic() - t, 10)
+        self.assertEqual(info["stopped"], "interrupt")
+
+    def test_early_exit_on_success(self):
+        S, T = nx.path_graph(4), nx.path_graph(8)
+        emb, ok, info = pssa.find_embedding(S, T, random_seed=1, steps=10 ** 9,
+                                            return_faulty=True, return_info=True)
+        self.assertTrue(ok)
+        self.assertLess(info["steps_run"], 10 ** 9)
+
+
+class TestCooling(unittest.TestCase):
+    """The temperature runs geometrically from t0 to t1 over the schedule, however it is set."""
+    S, T = nx.complete_graph(30), dwave.graphs.chimera_graph(3)     # does not fit
+    HUGE = 10 ** 12
+
+    def run_hard(self, **kwargs):
+        kwargs.setdefault("steps", 20000)
+        return pssa.find_embedding(self.S, self.T, random_seed=1, return_faulty=True,
+                                   return_info=True, **kwargs)[2]
+
+    def assertColdEnd(self, info, t1=0.05, slack=1.1):
+        self.assertGreaterEqual(info["final_temperature"], t1)
+        self.assertLess(info["final_temperature"], slack * t1)
+
+    def test_a_step_budget_ends_at_t1(self):
+        self.assertColdEnd(self.run_hard(), slack=1.01)
+        info = self.run_hard(temp=(3, 0.4))
+        self.assertColdEnd(info, 0.4, slack=1.01)
+
+    def test_constant_temperature(self):
+        for t in (0.02, 1, 40):
+            with self.subTest(t=t):
+                self.assertEqual(self.run_hard(temp=(t, t))["final_temperature"], t)
+
+    def test_a_solved_run_stops_before_the_end_of_the_schedule(self):
+        S, T = nx.random_regular_graph(3, 60, seed=1), dwave.graphs.pegasus_graph(4)
+        chains, ok, info = pssa.find_embedding(S, T, random_seed=3, steps_per_node=3000, shrink_phase=False,
+                                               return_faulty=True, return_info=True)
+        self.assertTrue(ok)
+        self.assertGreater(info["final_temperature"], 0.05)
+        self.assertLess(info["final_temperature"], 1.0)
+
+    def test_the_temperature_reaches_the_annealer(self):
+        rate = lambda t: (lambda i: i["accepted"] / i["steps_run"])(self.run_hard(temp=(t, t)))
+        self.assertGreater(rate(50), rate(0.005) + 0.05)        # almost every move, against only the free ones
+
+    def test_a_stretched_schedule_ends_at_t1(self):
+        t = time.monotonic()
+        info = self.run_hard(steps=None, steps_per_node=0, timeout=0.5)
+        self.assertGreaterEqual(time.monotonic() - t, 0.5)
+        self.assertEqual(info["stopped"], "timeout")
+        self.assertColdEnd(info)
+
+    def test_steps_that_do_not_fit_in_the_timeout_are_compressed(self):
+        t = time.monotonic()
+        info = self.run_hard(steps=self.HUGE, timeout=0.5)
+        self.assertGreaterEqual(time.monotonic() - t, 0.5)
+        self.assertLess(time.monotonic() - t, 5)
+        self.assertEqual(info["stopped"], "timeout")
+        self.assertLess(info["steps_run"], self.HUGE)
+        self.assertColdEnd(info)
+
+    def test_steps_that_fit_in_the_timeout_set_the_schedule(self):
+        info = self.run_hard(steps=20000, timeout=1000)
+        self.assertEqual(info["steps_run"], 20000)
+        self.assertIsNone(info["stopped"])
+        self.assertColdEnd(info, slack=1.01)
+
+    def test_compressed_shrink_beats_a_short_complete_one(self):
+        S, T = nx.random_regular_graph(3, 60, seed=1), dwave.graphs.pegasus_graph(4)
+        sumsq = lambda emb: sum(len(c) ** 2 for c in emb.values())
+        run = lambda **kw: pssa.find_embedding(S, T, random_seed=3, steps_per_node=3000, return_faulty=True,
+                                               return_info=True, **kw)
+        emb, ok, info = run(shrink_steps_per_node=10 ** 6, timeout=2)       # does not fit in the time left
+        short, ok_short, _ = run(shrink_steps_per_node=50)
+        self.assertTrue(ok and ok_short)
+        self.assertEqual(info["stopped"], "timeout")
+        self.assertLessEqual(sumsq(emb), sumsq(short))
+
+    def test_the_timeout_covers_the_whole_run(self):
+        # a shrink schedule stretched over the time left uses that time, not the whole timeout again
+        S, T = nx.random_regular_graph(3, 60, seed=1), dwave.graphs.pegasus_graph(4)
+        _, ok, info = pssa.find_embedding(S, T, random_seed=3, steps_per_node=3000, shrink_steps_per_node=0,
+                                          timeout=2, return_faulty=True, return_info=True)
+        self.assertTrue(ok)
+        self.assertEqual(info["stopped"], "timeout")
+        self.assertGreater(info["shrink_time"], 1)
+        self.assertLessEqual(info["annealing_time"] + info["shrink_time"], 2.05)
+
+    def test_bad_temperatures(self):
+        S, T = nx.path_graph(3), nx.path_graph(6)
+        nan, inf = float("nan"), float("inf")
+        for temp in ((0, 1), (-1, 0), (.01, nan), (inf, .01), (0.5, 0.6)):
+            with self.subTest(temp=temp):
+                with self.assertRaises(ValueError):
+                    pssa.find_embedding(S, T, random_seed=1, temp=temp)
+        self.assertTrue(pssa.find_embedding(S, T, random_seed=1, temp=(0.3, 0.3)))
+
+
+class TestIsolatedNodes(unittest.TestCase):
+    def test_isolated_source_nodes_get_their_own_target_nodes(self):
+        S, T = nx.path_graph(4), nx.path_graph(30)
+        S.add_nodes_from(["a", "b"])
+        emb = pssa.find_embedding(S, T, random_seed=1)
+        self.assertEqual(set(emb), set(S))
+        self.assertTrue(verify_embedding(emb, S, T))
+        used = [q for c in emb.values() for q in c]
+        self.assertEqual(len(used), len(set(used)))
+
+    def test_isolated_source_nodes_only(self):
+        S, T = nx.empty_graph(3), nx.path_graph(5)
+        emb = pssa.find_embedding(S, T, random_seed=1)
+        self.assertEqual(set(emb), set(S))
+        self.assertEqual(len({q for c in emb.values() for q in c}), 3)
+
+    def test_too_many_isolated_source_nodes(self):
+        S, T = nx.path_graph(4), nx.path_graph(30)      # fewer than 30 free target nodes
+        S.add_nodes_from(range(100, 130))
+        self.assertEqual(pssa.find_embedding(S, T, random_seed=1), {})
+        emb, ok = pssa.find_embedding(S, T, random_seed=1, return_faulty=True)
+        self.assertFalse(ok)
+        self.assertLess(len(emb), S.number_of_nodes())
+        S.remove_nodes_from(range(105, 130))            # now they fit
+        self.assertEqual(set(pssa.find_embedding(S, T, random_seed=1)), set(S))
+
+    def test_isolated_source_node_uses_isolated_target_nodes(self):
+        S, T = nx.path_graph(3), nx.path_graph(3)       # no room except T's isolated node
+        S.add_node("x")
+        T.add_node("dead")
+        emb = pssa.find_embedding(S, T, random_seed=1)
+        self.assertEqual(emb["x"], ["dead"])
+
+    def test_isolated_target_nodes(self):
+        T = dwave.graphs.zephyr_graph(2)
+        T.remove_edges_from(list(T.edges(5)))
+        self.assertEqual(T.degree(5), 0)
+        S = nx.complete_graph(5)
+        emb = pssa.find_embedding(S, T, random_seed=1)       # default partition
+        self.assertTrue(verify_embedding(emb, S, T))
+        self.assertNotIn(5, [q for c in emb.values() for q in c])
+
+    def test_explicit_partition_may_list_isolated_target_nodes(self):
+        T = dwave.graphs.zephyr_graph(2)
+        T.remove_edges_from(list(T.edges(5)))
+        S = nx.complete_graph(5)
+        emb = pssa.find_embedding(S, T, partition=pssa.topology_partition(T), random_seed=1)
+        self.assertTrue(verify_embedding(emb, S, T))
+
+    def test_isolated_nodes_on_both_sides_with_string_labels(self):
+        S = nx.relabel_nodes(nx.path_graph(3), str)
+        S.add_node("iso")
+        T = nx.relabel_nodes(nx.path_graph(8), lambda i: f"q{i}")
+        T.add_node("dead")
+        emb = pssa.find_embedding(S, T, random_seed=1)
+        self.assertTrue(verify_embedding(emb, S, T))
+        self.assertEqual(emb["iso"], ["dead"])
+
+
+class TestSelfLoops(unittest.TestCase):
+    """Self-loops are ignored, and a node with only loops is an isolated node."""
+
+    def check(self, S, T):
+        emb = pssa.find_embedding(S, T, random_seed=1)
+        S0, T0 = without_loops(S), without_loops(T)
+        nodes = set(S0.nodes) if hasattr(S0, "nodes") else {v for e in S0 for v in e}
+        self.assertTrue(emb)
+        self.assertTrue(nodes <= set(emb))
+        self.assertTrue(verify_embedding({v: emb[v] for v in nodes}, S0, T0))
+        return emb
+
+    def test_loop_on_a_node_with_edges(self):
+        S = nx.path_graph(3)
+        S.add_edge(1, 1)
+        self.check(S, nx.path_graph(8))
+        self.check(list(S.edges), list(nx.path_graph(8).edges))
+        T = nx.path_graph(8)
+        T.add_edge(3, 3)
+        self.check(nx.path_graph(3), T)
+        self.check([(0, 1), (1, 2)], [(0, 1), (1, 2), (2, 3), (3, 3)])
+
+    def test_loop_only_source_node(self):
+        S = nx.path_graph(3)
+        S.add_edge("L", "L")
+        emb = self.check(S, nx.path_graph(8))
+        self.assertIn("L", emb)
+        emb = self.check([(0, 1), (1, 2), (5, 5)], nx.path_graph(8))
+        self.assertIn(5, emb)
+
+    def test_multigraph_loops(self):
+        S = nx.MultiGraph(nx.path_graph(3))
+        S.add_edges_from([(1, 1), (1, 1), ("L", "L"), ("L", "L")])
+        emb = self.check(S, nx.path_graph(8))
+        self.assertIn("L", emb)
+        T = nx.MultiGraph(nx.path_graph(8))
+        T.add_edges_from([(99, 99), (99, 99)])
+        emb = self.check(nx.path_graph(3), T)
+        self.assertNotIn(99, [q for c in emb.values() for q in c])
+
+    def test_loop_only_target_node(self):
+        T = nx.path_graph(8)
+        T.add_edge(99, 99)
+        emb = self.check(nx.path_graph(3), T)
+        self.assertNotIn(99, [q for c in emb.values() for q in c])
+        self.check([(0, 1), (1, 2)], list(nx.path_graph(8).edges) + [(99, 99)])
 
 
 if __name__ == "__main__":
