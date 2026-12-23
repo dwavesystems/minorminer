@@ -171,6 +171,7 @@ class Grid:
         self.missing_internal_couplers = self._missing_internal_couplers()
         self.runs = self._survey_ext()
         self.side_order = self._survey_side_order()
+        self._neighbors = self._survey_neighbors()
 
     def _classify_present_linear(self, present_nodes_linear: set[int]) -> None:
         """File every ideal-Zephyr node as present or missing, by linear coordinate.
@@ -284,7 +285,7 @@ class Grid:
         e = (lcoord1, lcoord2) if lcoord1 < lcoord2 else (lcoord2, lcoord1)
         return e in self.edges
 
-    def neighbors(self, ccoord: Node) -> list[Node]:
+    def neighbors(self, ccoord: Node) -> tuple[Node, ...]:
         """All neighbors of a node in the grid.
 
         A neighbor is a present node joined to ``ccoord`` by a working coupler of
@@ -296,26 +297,27 @@ class Grid:
         Returns:
             The neighbors of ``ccoord``: internal ones first, then odd and external ones.
         """
-        node_lcoord = self.cartesian_to_linear(ccoord)
-        if node_lcoord is None:
-            return []
+        return self._neighbors.get(ccoord, ())
 
-        x, y, k = ccoord
-        to_linear, has_edge = self.cartesian_to_linear, self.has_edge
-        same_k_offsets = _V_SAME_K_OFFSETS if self.is_vertical(ccoord) else _H_SAME_K_OFFSETS
-        out = []
-        for dx, dy in _INTERNAL_COUPLER_OFFSETS:
-            for kp in range(self.t):
-                nbr = (x + dx, y + dy, kp)
-                nbr_lcoord = to_linear(nbr)
-                if nbr_lcoord is not None and has_edge(node_lcoord, nbr_lcoord):
-                    out.append(nbr)
+    def _survey_neighbors(self) -> dict[Node, tuple[Node, ...]]:
+        """Find the neighbors of every present node, in the order :meth:`neighbors` returns them.
 
-        for dx, dy in same_k_offsets:
-            nbr = (x + dx, y + dy, k)
-            nbr_lcoord = to_linear(nbr)
-            if nbr_lcoord is not None and has_edge(node_lcoord, nbr_lcoord):
-                out.append(nbr)
+        Returns:
+            ``{node: neighbors}`` for every present node.
+        """
+        present, has_edge = self.present_qubits, self.has_edge
+        out = {}
+        for node, node_lcoord in present.items():
+            x, y, k = node
+            same_k_offsets = _V_SAME_K_OFFSETS if self.is_vertical(node) else _H_SAME_K_OFFSETS
+            candidates = [
+                (x + dx, y + dy, kp) for dx, dy in _INTERNAL_COUPLER_OFFSETS for kp in range(self.t)
+            ] + [(x + dx, y + dy, k) for dx, dy in same_k_offsets]
+            out[node] = tuple(
+                nbr
+                for nbr in candidates
+                if nbr in present and has_edge(node_lcoord, present[nbr])
+            )
         return out
 
     # Ideal, fault-independent geometry, computed on demand.

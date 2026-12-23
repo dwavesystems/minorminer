@@ -1,0 +1,12 @@
+---
+features:
+  - |
+    Add ``repair_chains`` (``minorminer.utils._clique.repair``), which turns
+    skeleton chains on a faulty Zephyr grid into a clique embedding used by the
+    Zephyr clique embedder: it finds pairs of chains that no working coupler
+    joins, extends chains with interchain bridges where it can, and drops chains
+    where it cannot. This module is private and not part of the public API.
+  - |
+    ``Grid.neighbors`` (``minorminer.utils._clique.grid``) now looks up
+    neighbors precomputed when the grid is built and returns a tuple instead of
+    a list. This module is private and not part of the public API.
