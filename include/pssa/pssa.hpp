@@ -63,7 +63,10 @@ struct pssa_parameters {
     std::vector<std::vector<int>> target_partition;
     bool forest_guide = true;
     // Deadline and cancellation, checked every `check_every` annealing steps (never inside a
-    // step, so the state is a valid embedding-in-progress whenever annealing stops).
+    // step, so the state is a valid embedding-in-progress whenever annealing stops).  When
+    // both steps and steps_per_node are zero, the annealing schedule is stretched to the
+    // length of the timeout, and check_every determines the granularity of the annealing
+    // schedule.
     double timeout = 0;                     // seconds from the start of run(); <= 0 means no limit
     uint64_t check_every = 4096;
     bool (*cancelled)() = nullptr;          // polled with the deadline; true stops the run
@@ -76,7 +79,8 @@ struct pssa_result {
     int anneal_best = 0;
     uint64_t steps_run = 0;
     uint64_t accepted = 0;
-    int stopped = 0;                        // why annealing ended early: 0 not, 1 timeout, 2 cancelled
+    int stopped = 0;                        // why the run ended early: 0 not, 1 timeout, 2 cancelled
+    double annealing_time = 0;              // annealing time in seconds
 };
 
 struct xorisho256 {  // xoshiro256**
@@ -131,6 +135,8 @@ public:
         if (S.n > T.n) throw std::invalid_argument("source graph larger than target graph");
         if (guide.edges.empty() && (params.p_any0 < 1 || params.p_any1 < 1))
             throw std::invalid_argument("guide graph has no edges and p_any < 1");
+        if (params.steps_per_node == 0 && params.steps == 0 && params.timeout <= 0)
+            throw std::invalid_argument("need a time or step limit");
     }
     
     pssa_result run() {
@@ -316,12 +322,9 @@ private:
         }
     }
 
-    // Schedule position step in [0, steps): the step count
-    double temperature(uint64_t step, uint64_t steps) const {
-        double half = steps / 2.0;
-        bool second = step >= half;
-        double frac = (second ? step - half : (double)step) / half;
-        return (second ? params.t1 : params.t0) * std::pow(params.decay, frac);
+    // Annealing temperature at progress `frac` in [0, 1] through the schedule
+    double temperature(double frac) const {
+        return params.t0 * std::pow(params.t1 / params.t0, frac);
     }
 
     bool accept(int delta, double temp) {
@@ -397,31 +400,43 @@ private:
                 if (int i = S.edge_id(u, v); i >= 0) energy += (++hits[i])==1;
     }
 
-    double elapsed() const {
-        return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    static double elapsed(std::chrono::steady_clock::time_point begin) {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
     }
 
     void anneal(pssa_result& result) {
         const int target = (int) S.edges.size();
-        const uint64_t steps = params.steps ? params.steps : (uint64_t)(params.steps_per_node * T.n);
+        const phase_budget budget{params.steps ? params.steps : (uint64_t)(params.steps_per_node * T.n), params.timeout};
         int best = energy;
         std::vector<int> best_state = owner;
-        uint64_t step = 0, check_interrupt = params.check_every;
-        for (; step < steps && best < target; step++) {
-            double temp = temperature(step, steps);
-            double frac = (double)step / steps;
+        uint64_t step = 0;
+        //poll for interrupts `check_every` steps if we have an interrupt handler or a timeout
+        //otherwise zero it and let it underflow on the first step
+        uint64_t check_interrupt = (params.cancelled || params.timeout)?params.check_every:0;
+        const double began = elapsed(start);
+        double used = began;                    // seconds into the run, as of the last poll
+        double frac = 0, temp = temperature(0);
+        for (; best < target; step++) {
+            double frac;
+            if (steps) {
+                if (step >= steps) break;
+                frac = (step / (double)steps);
+            } else frac = elapsed_time / params.timeout;
+            double temp = temperature(frac);
             double p_any = params.p_any0 + (params.p_any1 - params.p_any0) * frac;
             bool accepted = rng.uniform() < 1.0-frac ? shift_step(temp, p_any) : swap_step(temp);
             if (accepted) {
                 ++ result.accepted;
                 if (energy > best) best = energy, best_state = owner;            
             }
-            if (--check_interrupt <= 0) {
+            if (--check_interrupt == 0) {
                 if (params.cancelled && params.cancelled()) { result.stopped = 2; ++step; break; }
-                if (params.timeout > 0 && elapsed() >= params.timeout) { result.stopped = 1; ++step; break; }
+                used = elapsed(start);
+                if (params.timeout > 0 && used >= params.timeout) { result.stopped = 1; ++step; break; }
                 check_interrupt = params.check_every;
             }
         }
+        result.annealing_time = (result.stopped == 1)?elapsed_time:elapsed(begin);
         result.steps_run = step;
         if (energy < best) load(best_state);
     }

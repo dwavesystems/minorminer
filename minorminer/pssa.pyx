@@ -15,12 +15,30 @@
 # cython: language_level=3
 """Minor embedding by probabilistic swap-shift annealing (PSSA).
 
-Every target node starts in some chain. A *guide*, a subgraph of the target
-graph ``T`` made of a random spanning forest of each part of a partition of
-``T``, tells the initial placement and the shifts which way to grow chains.
-Simulated annealing then shifts single target nodes between neighboring chains
-and swaps whole chains, maximizing the number of source edges that are realized;
-a final cleanup frees unneeded target nodes and links any missing edges.
+High-level Algorithm Description
+=================================
+
+This is a very rough description of the heuristic more properly described in
+[1], and most accurately described by the source code.
+
+The overall framework is defined by three graphs: the source graph :math:`S`,
+the target graph :math:`T`, and a guide graph :math:`G` which is a subgraph of
+:math:`T`.
+
+Our implementation initializes with a random assignment from source to target
+nodes, and grows these chains along the guide graph.  Then, there is a simulated
+annealing process whereby the energy is defined by the number of edges realized
+by the embedding.  Two varieties of "move" are made: swaps, and shifts.
+
+* the swap move interchanges the chains associated with two source nodes
+* the shift move picks a target node adjacent to a chain, and adds it to the
+  chain if unoccupied, or steals it from another chain if that would not empty
+  or disconnect that other chain.
+
+Finally, there is a cleanup phase wherein unneccessary target nodes are removed
+and unrealzied edges are attempted.
+
+[1] https://arxiv.org/pdf/2004.03819
 """
 
 from libc.stdint cimport uint64_t
@@ -96,11 +114,16 @@ def _as_graph(G):
     if hasattr(G, "nodes") and hasattr(G, "edges"):
         labels = list(G.nodes)
         edges = G.edges
+        nodes = dict.fromkeys(v for e in edges if e[0] != e[1] for v in e)
+        isolated = [v for v in G if v not in nodes]
     else:
         edges = list(G)
-        labels = list(dict.fromkeys(v for e in edges for v in e))
+        nodes = dict.fromkeys(v for e in edges if e[0] != e[1] for v in e)
+        isolated = list(dict.fromkeys(v for u, v in edges if u not in nodes))
+    labels = list(nodes)
+    edges = [e for e in edges if e[0] != e[1]]
     index = {v: i for i, v in enumerate(labels)}
-    return labels, index, [(index[e[0]], index[e[1]]) for e in edges]
+    return labels, index, isolated, [(index[e[0]], index[e[1]]) for e in edges]
 
 def topology_partition(T):
     """Partition the qubits of a hardware graph graph by orientation.
@@ -168,6 +191,8 @@ def find_embedding(S, T, *, partition=None, random_seed=None, steps=None, steps_
                    terminal_search=True, forest_guide=True, timeout=None, return_faulty=False, return_info=False):
     """Find a minor embedding of ``S`` in ``T`` by swap-shift annealing.
 
+    https://arxiv.org/pdf/2004.03819
+
     Args:
         S (NetworkX Graph or iterable of edges):
             The source graph. Isolated nodes are only seen if ``S`` is a graph.
@@ -213,12 +238,22 @@ def find_embedding(S, T, *, partition=None, random_seed=None, steps=None, steps_
 
         timeout (float, optional, default=None):
             Wall-clock limit in seconds, counted from the start of the run; None or 0
-            means no limit. Annealing stops at the deadline, possibly still hot (the
-            schedule does not yet adapt to the limit); the final cleanup and relink
-            still run, so a run stopped by the clock can finish. Ctrl-C also stops
-            the run, but without the final step; as in
-            :func:`minorminer.find_embedding`, the interrupt is consumed and the
-            best embedding so far is returned (``info["stopped"]`` is ``"interrupt"``).
+            means no limit. The cooling schedule follows whichever is further along,
+            the fraction of the steps taken or the fraction of the timeout used:
+
+            * with a timeout and ``steps_per_node=0`` (and ``steps`` None), the
+              schedule is stretched over the whole timeout. It then depends on the
+              speed of the machine and not only on the number of steps taken;
+            * with a timeout and a step count, a run whose steps do not fit cools
+              faster and ends cold at the deadline;
+            * with a step count alone, the schedule depends on the steps only.
+
+            A run that reaches the deadline reports ``info["stopped"] == "timeout"``;
+            the final cleanup and relink still run, so it can still solve. The
+            clock is read every 4096 steps. Ctrl-C also stops the run, but without
+            the final step; as in :func:`minorminer.find_embedding`, the interrupt
+            is consumed and the best embedding so far is returned
+            (``info["stopped"]`` is ``"interrupt"``).
 
         return_faulty (bool, optional, default=False):
             Return the chains even when some source edges are not realized,
@@ -250,8 +285,8 @@ def find_embedding(S, T, *, partition=None, random_seed=None, steps=None, steps_
     cdef pssa_result result
     cdef int n_S, n_T
 
-    S_labels, _, es = _as_graph(S)
-    T_labels, T_index, et = _as_graph(T)
+    S_labels, _, S_isolated, es = _as_graph(S)
+    T_labels, T_index, T_isolated, et = _as_graph(T)
     n_S, n_T = len(S_labels), len(T_labels)
     edges_S = es
     edges_T = et
@@ -261,8 +296,12 @@ def find_embedding(S, T, *, partition=None, random_seed=None, steps=None, steps_
             partition = topology_partition(T)
         except (ValueError, AttributeError, KeyError):
             partition = [T_labels]
+    omit = {*T_isolated}
     try:
-        params.target_partition = [[T_index[q] for q in part] for part in partition]
+        params.target_partition = [
+            [T_index[q] for q in part if q not in omit]
+            for part in partition
+        ]
     except KeyError as e:
         raise ValueError(f"partition contains {e.args[0]!r}, which is not a node of T") from None
 
@@ -284,13 +323,23 @@ def find_embedding(S, T, *, partition=None, random_seed=None, steps=None, steps_
     with nogil:
         result = pssa_run(n_S, edges_S, n_T, edges_T, params)
 
-    chains = {}
+    emb = {}
     if result.success or return_faulty:
-        chains = {S_labels[v]: [T_labels[q] for q in result.chain[v]] for v in range(n_S)}
+        emb = {S_labels[v]: [T_labels[q] for q in result.chain[v]] for v in range(n_S)}
+        if S_isolated:
+            footprint = dict.fromkeys(q for chain in emb.values() for q in chain)
+            T_isolated.extend(q for q in T_labels if q not in footprint)
+            result.success &= len(S_isolated) <= len(T_isolated)
+            if return_faulty or result.success:
+                for s, t in zip(S_isolated, T_isolated):
+                    emb[s] = [t]
+            else:
+                emb.clear()
 
     if not (return_faulty or return_info):
-        return chains
-    out = (chains,)
+        return emb
+    out = (emb,)
+
     if return_faulty:
         out += (bool(result.success),)
     if return_info:
