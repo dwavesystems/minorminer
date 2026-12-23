@@ -236,7 +236,7 @@ class TestGrid(unittest.TestCase):
             nbrs = g.neighbors(c)
             self.assertEqual(len(nbrs), len(set(nbrs)))
             self.assertEqual(set(nbrs), set(G[c]))
-        self.assertEqual(g.neighbors(dropped), [])
+        self.assertEqual(g.neighbors(dropped), ())
 
     @parameterized.expand(
         [
