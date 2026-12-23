@@ -22,6 +22,7 @@ limitations under the License.
 #include<cstdint>
 #include<cmath>
 #include<stdexcept>
+#include<chrono>
 
 #include"graph.hpp"
 
@@ -61,6 +62,11 @@ struct pssa_parameters {
     uint64_t seed = 1;
     std::vector<std::vector<int>> target_partition;
     bool forest_guide = true;
+    // Deadline and cancellation, checked every `check_every` annealing steps (never inside a
+    // step, so the state is a valid embedding-in-progress whenever annealing stops).
+    double timeout = 0;                     // seconds from the start of run(); <= 0 means no limit
+    uint64_t check_every = 4096;
+    bool (*cancelled)() = nullptr;          // polled with the deadline; true stops the run
 };
 
 struct pssa_result {
@@ -70,6 +76,7 @@ struct pssa_result {
     int anneal_best = 0;
     uint64_t steps_run = 0;
     uint64_t accepted = 0;
+    int stopped = 0;                        // why annealing ended early: 0 not, 1 timeout, 2 cancelled
 };
 
 struct xorisho256 {  // xoshiro256**
@@ -99,15 +106,16 @@ struct xorisho256 {  // xoshiro256**
 class embedder {
     xorisho256 rng;
     std::vector<uint32_t> time;             // scratch BFS stamps, by target node
+    const pssa_parameters &params;
     std::vector<int> queue, parent;
     uint32_t now = 0;
-    const pssa_parameters &params;
     const graph &S, &T, guide;
 
     std::vector<int> owner, pos;            // target node -> source node (-1 free), index in chain
     std::vector<std::vector<int>> chain;    // source node -> target nodes
     std::vector<int> hits;                  // source edge -> #target edges between its chains
     int energy = 0;                         // #source edges with hits > 0
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();   // of run(); `timeout` counts from here
 
     std::vector<int> hit_u, hits_u, hit_w, hits_w;  // scratch, indexed by source node
     
@@ -132,7 +140,7 @@ public:
         place();
         anneal(result);
         result.anneal_best = energy;
-        if (params.terminal_search) {
+        if (params.terminal_search && result.stopped != 2) {  // a timeout still gets its cleanup, a cancel does not
             for (int round = 0; round < 3; round++) {
                 cleanup();
                 if (energy == result.target) break;
@@ -237,11 +245,11 @@ private:
     // pick up all the edges in the guide partition
     std::vector<std::pair<int, int>> guide_edges() {
         std::vector<std::pair<int, int>> edges;
-        int seen=0, t0 = now;
+        int seen=0; auto t0 = now;
         for (auto &part: params.target_partition) {
             now++;
             for (int q: part) {
-                if (q < 0 || q >= T.n || time[q] > t0) goto fault;
+                if (q < 0 || q >= (int)T.n || time[q] > t0) goto fault;
                 ++seen, time[q]=now;
                 for (int p: T.nbrs(q)) if (time[p] == now) edges.emplace_back(p, q);
             }
@@ -389,12 +397,16 @@ private:
                 if (int i = S.edge_id(u, v); i >= 0) energy += (++hits[i])==1;
     }
 
+    double elapsed() const {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    }
+
     void anneal(pssa_result& result) {
         const int target = (int) S.edges.size();
         const uint64_t steps = params.steps ? params.steps : (uint64_t)(params.steps_per_node * T.n);
         int best = energy;
         std::vector<int> best_state = owner;
-        uint64_t step = 0;
+        uint64_t step = 0, check_interrupt = params.check_every;
         for (; step < steps && best < target; step++) {
             double temp = temperature(step, steps);
             double frac = (double)step / steps;
@@ -404,6 +416,11 @@ private:
                 ++ result.accepted;
                 if (energy > best) best = energy, best_state = owner;            
             }
+            if (--check_interrupt <= 0) {
+                if (params.cancelled && params.cancelled()) { result.stopped = 2; ++step; break; }
+                if (params.timeout > 0 && elapsed() >= params.timeout) { result.stopped = 1; ++step; break; }
+                check_interrupt = params.check_every;
+            }
         }
         result.steps_run = step;
         if (energy < best) load(best_state);
@@ -412,7 +429,7 @@ private:
     void cleanup() {
         for (bool changed = true; changed;) {
             changed = false;
-            for (int q=0; q<T.n; q++) {
+            for (int q=0; q < (int)T.n; q++) {
                 if (owner[q] >= 0 && removable(q) && delta_move(q, -1) == 0)
                     unassign(q), changed=true;
             }

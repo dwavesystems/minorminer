@@ -103,6 +103,14 @@ py.extension_module(
     kwargs: cpp_extension_kwargs,
 )
 py.extension_module(
+    'pssa',
+    'minorminer/pssa.pyx',
+    dependencies: [minorminer_dep],
+    install: true,
+    override_options: ['cython_language=cpp'],
+    subdir: 'minorminer/',
+)
+py.extension_module(
     'subgraph',
     'minorminer/subgraph.pyx',
     dependencies: [glasgow_dep],
