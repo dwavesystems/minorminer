@@ -497,7 +497,9 @@ class TestSwapMix(unittest.TestCase):
                                    return_faulty=True, return_info=True, **kwargs)
 
     def test_default_is_a_quarter_rising_to_a_half(self):
-        self.assertEqual(self.run_mix(), self.run_mix(p_swap=(0.25, 0.5)))
+        a, b = self.run_mix(), self.run_mix(p_swap=(0.25, 0.5))
+        self.assertEqual(a[0], b[0])
+        self.assertEqual(a[2]["accepted"], b[2]["accepted"])
 
     def test_the_mix_has_an_effect_in_the_right_direction(self):
         accepted = {ps: self.run_mix(ps)[2]["accepted"] for ps in [(0, 0), (1, 1), (0.25, 0.5)]}
@@ -528,6 +530,175 @@ class TestSwapMix(unittest.TestCase):
             with self.subTest(p_swap=ps):
                 emb = pssa.find_embedding(S, T, random_seed=1, p_swap=ps)
                 self.assertTrue(verify_embedding(emb, S, T))
+
+
+class TestShrink(unittest.TestCase):
+    S = nx.random_regular_graph(3, 60, seed=1)
+    T = dwave.graphs.pegasus_graph(4)
+    HARD_S, HARD_T = nx.complete_graph(30), dwave.graphs.chimera_graph(3)     # does not fit
+
+    def run_easy(self, **kwargs):
+        kwargs.setdefault("steps_per_node", 3000)
+        return pssa.find_embedding(self.S, self.T, random_seed=3, return_faulty=True,
+                                   return_info=True, **kwargs)
+
+    def run_hard(self, **kwargs):
+        kwargs.setdefault("steps", 20000)
+        return pssa.find_embedding(self.HARD_S, self.HARD_T, random_seed=1, return_faulty=True,
+                                   return_info=True, **kwargs)
+
+    @staticmethod
+    def size(emb):
+        return sum(len(c) for c in emb.values())
+
+    def assertValid(self, emb):
+        self.assertTrue(verify_embedding(emb, self.S, self.T))
+        used = [q for c in emb.values() for q in c]
+        self.assertEqual(len(used), len(set(used)))
+
+    def test_shrinking_makes_chains_smaller(self):
+        off, ok_off, info_off = self.run_easy(shrink_phase=False)
+        on, ok_on, info_on = self.run_easy(shrink_steps_per_node=2000)
+        self.assertTrue(ok_off and ok_on)
+        self.assertValid(off)
+        self.assertValid(on)
+        self.assertLess(self.size(on), self.size(off))
+        self.assertEqual(info_off["shrink_steps_run"], 0)
+        self.assertGreater(info_on["shrink_steps_run"], 0)
+        self.assertGreater(info_on["accepted_shrink"], 0)
+
+    def test_shrinking_never_enlarges(self):
+        off = self.run_easy(shrink_phase=False)[0]
+        for spn in (1, 10, 100, 2000):
+            with self.subTest(shrink_steps_per_node=spn):
+                on, ok, _ = self.run_easy(shrink_steps_per_node=spn)
+                self.assertTrue(ok)
+                self.assertValid(on)
+                self.assertLessEqual(self.size(on), self.size(off))
+
+    def test_more_steps_shrink_more(self):
+        short = self.size(self.run_easy(shrink_steps_per_node=20)[0])
+        long = self.size(self.run_easy(shrink_steps_per_node=5000)[0])
+        self.assertLess(long, short)
+
+    def test_the_budget_is_steps_per_node(self):
+        _, ok, info = self.run_easy(shrink_steps_per_node=50)
+        self.assertTrue(ok)
+        self.assertEqual(info["shrink_steps_run"], 50 * self.T.number_of_nodes())
+
+    def test_parameters_reach_the_annealer(self):
+        off = self.size(self.run_easy(shrink_phase=False)[0])
+        # without releases chains can swap nodes but never get smaller
+        no_release = self.size(self.run_easy(shrink_steps_per_node=500, shrink_p_release=0)[0])
+        self.assertEqual(no_release, off)
+        base = self.size(self.run_easy(shrink_steps_per_node=500)[0])
+        cold = self.size(self.run_easy(shrink_steps_per_node=500, shrink_temp=(1, 1))[0])
+        self.assertLess(base, off)
+        self.assertNotEqual(base, cold)
+
+    def test_deterministic(self):
+        a = self.run_easy(shrink_steps_per_node=300)
+        b = self.run_easy(shrink_steps_per_node=300)
+        self.assertEqual(a[0], b[0])
+        self.assertEqual(a[2]["accepted_shrink"], b[2]["accepted_shrink"])
+
+    def test_info_reports_the_phase(self):
+        _, _, info = self.run_easy(shrink_steps_per_node=100)
+        for key in ("annealing_time", "shrink_time", "accepted_shrink", "shrink_steps_run"):
+            self.assertIn(key, info)
+        self.assertGreaterEqual(info["shrink_time"], 0)
+        self.assertIsNone(info["stopped"])
+
+    def test_steps_bound_the_shrink_phase(self):
+        # with steps given, the anneal and the shrink share them
+        steps = 100000
+        _, ok, info = self.run_easy(steps=steps, shrink_steps_per_node=500)
+        self.assertTrue(ok)
+        self.assertLess(info["steps_run"], steps)               # solved early
+        self.assertEqual(info["steps_run"] + info["shrink_steps_run"], steps)
+
+    def test_no_steps_left_no_shrink(self):
+        _, ok, info = self.run_easy(steps=3000 * self.T.number_of_nodes(), shrink_steps_per_node=500)
+        if info["steps_run"] == 3000 * self.T.number_of_nodes():
+            self.assertEqual(info["shrink_steps_run"], 0)
+
+    def test_steps_without_a_shrink_budget_do_not_shrink_or_hang(self):
+        watchdog = threading.Timer(15, _thread.interrupt_main)      # fail instead of hanging
+        watchdog.start()
+        try:
+            emb, ok, info = self.run_easy(steps=100000, shrink_steps_per_node=0)
+        finally:
+            watchdog.cancel()
+        self.assertIsNone(info["stopped"])
+        self.assertTrue(ok)
+        self.assertEqual(info["shrink_steps_run"], 0)
+
+    def test_shrink_needs_a_limit(self):
+        with self.assertRaises(ValueError):
+            self.run_easy(shrink_steps_per_node=0)
+        # but not when there is nothing to shrink
+        self.assertTrue(self.run_easy(shrink_steps_per_node=0, shrink_phase=False)[1])
+
+    def test_shrink_by_the_clock(self):
+        t = time.monotonic()
+        emb, ok, info = self.run_easy(shrink_steps_per_node=0, timeout=1.5)
+        elapsed = time.monotonic() - t
+        self.assertTrue(ok)
+        self.assertValid(emb)
+        self.assertGreaterEqual(elapsed, 1.4)
+        self.assertLess(elapsed, 5)
+        self.assertGreater(info["shrink_steps_run"], 0)
+        self.assertLess(self.size(emb), self.size(self.run_easy(shrink_phase=False)[0]))
+
+    def test_timeout_stops_the_shrink_phase(self):
+        t = time.monotonic()
+        emb, ok, info = self.run_easy(shrink_steps_per_node=10 ** 6, timeout=1.5)
+        self.assertLess(time.monotonic() - t, 5)
+        self.assertTrue(ok)                       # it had solved before the clock ran out
+        self.assertEqual(info["stopped"], "timeout")
+        self.assertGreater(info["shrink_steps_run"], 0)
+        self.assertLess(info["shrink_steps_run"], 10 ** 6 * self.T.number_of_nodes())
+        self.assertValid(emb)
+
+    def test_interrupt_stops_the_shrink_phase(self):
+        timer = threading.Timer(0.7, _thread.interrupt_main)
+        timer.start()
+        t = time.monotonic()
+        try:
+            emb, ok, info = self.run_easy(shrink_steps_per_node=10 ** 6)
+        finally:
+            timer.cancel()
+        self.assertLess(time.monotonic() - t, 5)
+        self.assertTrue(ok)
+        self.assertEqual(info["stopped"], "interrupt")
+        self.assertGreater(info["shrink_steps_run"], 0)
+        self.assertValid(emb)                     # the best state so far is restored
+
+    def test_no_shrink_when_unsolved(self):
+        emb, ok, info = self.run_hard(shrink_steps_per_node=1000)
+        self.assertFalse(ok)
+        self.assertEqual(info["shrink_steps_run"], 0)
+        self.assertEqual(info["accepted_shrink"], 0)
+
+    def test_no_shrink_after_a_timeout_in_the_anneal(self):
+        emb, ok, info = self.run_hard(steps=10 ** 12, shrink_steps_per_node=1000, timeout=0.3)
+        self.assertEqual(info["stopped"], "timeout")
+        self.assertEqual(info["shrink_steps_run"], 0)
+
+    def test_no_shrink_after_an_interrupt_in_the_anneal(self):
+        timer = threading.Timer(0.3, _thread.interrupt_main)
+        timer.start()
+        try:
+            emb, ok, info = self.run_hard(steps=10 ** 12, shrink_steps_per_node=1000)
+        finally:
+            timer.cancel()
+        self.assertEqual(info["stopped"], "interrupt")
+        self.assertEqual(info["shrink_steps_run"], 0)
+
+    def test_shrink_is_skipped_for_isolated_only_sources(self):
+        # nothing to shrink: every node is its own chain
+        emb = pssa.find_embedding(nx.empty_graph(3), nx.path_graph(5), random_seed=1)
+        self.assertEqual(sorted(len(c) for c in emb.values()), [1, 1, 1])
 
 
 if __name__ == "__main__":
