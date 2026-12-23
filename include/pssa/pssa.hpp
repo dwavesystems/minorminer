@@ -1,0 +1,448 @@
+/*
+Copyright 2026 D-Wave Inc.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+#pragma once
+
+
+#include<vector>
+#include<algorithm>
+#include<numeric>
+#include<cstdint>
+#include<cmath>
+#include<stdexcept>
+
+#include"graph.hpp"
+
+namespace pssa_embedding {
+
+// How far a phase of the run has got through its cooling schedule, in [0, 1].  A phase is limited by a
+// step count, a time limit, or both; its progress is the larger of the fraction of the steps taken and
+// the fraction of the time used.  A phase whose steps do not fit in its time therefore cools faster and
+// ends cold at the deadline.
+struct phase_budget {
+    uint64_t steps = 0;                     // 0: no step limit
+    double seconds = 0;                     // <= 0: no time limit
+
+    double progress(uint64_t step, double used) const {
+        double f = 0;
+        if (steps) f = step / (double)steps;
+        if (seconds > 0) f = std::max(f, used / seconds);
+        return f;
+    }
+};
+
+struct pssa_parameters {
+    bool degree_weighted = true;
+
+    // Annealing budget: `steps` steps, or steps_per_node * |V(T)| when `steps` is zero.  When both are
+    // zero there is no step limit and the schedule is stretched over `timeout`.  `timeout` limits the
+    // whole run (see below); when it is set along with a step count, the schedule follows whichever
+    // of the two is further along.
+    uint64_t steps = 0;
+    uint64_t steps_per_node = 500;
+    double p_any0 = 0.095;
+    double p_any1 = 0.487;
+    double t0 = 0.5;
+    double t1 = 0.125;
+    double decay = 0.3;
+    bool terminal_search = true;
+    uint64_t seed = 1;
+    std::vector<std::vector<int>> target_partition;
+    bool forest_guide = true;
+};
+
+struct pssa_result {
+    bool success = false;
+    std::vector<std::vector<int>> chain;
+    int embedded = 0, target = 0;
+    int anneal_best = 0;
+    uint64_t steps_run = 0;
+    uint64_t accepted = 0;
+};
+
+struct xorisho256 {  // xoshiro256**
+    uint64_t s[4];
+    explicit xorisho256(uint64_t seed) {
+        for (auto& x : s) {  // splitmix64
+            uint64_t z = (seed += 0x9e3779b97f4a7c15ULL);
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            x = z ^ (z >> 31);
+        }
+    }
+    static uint64_t rotl(uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
+    uint64_t next() {
+        uint64_t r = rotl(s[1] * 5, 7) * 9, t = s[1] << 17;
+        s[2] ^= s[0]; s[3] ^= s[1]; s[1] ^= s[2]; s[0] ^= s[3]; s[2] ^= t; s[3] = rotl(s[3], 45);
+        return r;
+    }
+    double uniform() { return (next() >> 11) * 0x1.0p-53; }
+    int below(int n) { return (int)(((next() >> 32) * (uint64_t)n) >> 32); }  // n < 2^31
+    template<typename X>
+    const X &pick(const std::span<X> &obj) { return obj[below(obj.size())]; }
+    template<typename X>
+    const X &pick(const std::vector<X> &obj) { return obj[below(obj.size())]; }
+};
+
+class embedder {
+    xorisho256 rng;
+    std::vector<uint32_t> time;             // scratch BFS stamps, by target node
+    std::vector<int> queue, parent;
+    uint32_t now = 0;
+    const pssa_parameters &params;
+    const graph &S, &T, guide;
+
+    std::vector<int> owner, pos;            // target node -> source node (-1 free), index in chain
+    std::vector<std::vector<int>> chain;    // source node -> target nodes
+    std::vector<int> hits;                  // source edge -> #target edges between its chains
+    int energy = 0;                         // #source edges with hits > 0
+
+    std::vector<int> hit_u, hits_u, hit_w, hits_w;  // scratch, indexed by source node
+    
+public:
+    embedder(const graph& S, const graph& T, const pssa_parameters &p) : 
+        rng(p.seed), time(T.n, 0), params(p), parent(T.n, -1),
+        S(S), T(T), guide(T.n, params.forest_guide?guide_forest_edges():guide_edges()),
+        owner(T.n, -1), pos(T.n, 0),
+        chain(S.n), hits(S.edges.size(), 0),
+        hits_u(S.n, 0), hits_w(S.n, 0) {
+        for (size_t q = T.n; q--;)
+            if (T.degree(q) == 0) throw std::invalid_argument("target graph has isolated nodes");
+        if (S.n > T.n) throw std::invalid_argument("source graph larger than target graph");
+        if (guide.edges.empty() && (params.p_any0 < 1 || params.p_any1 < 1))
+            throw std::invalid_argument("guide graph has no edges and p_any < 1");
+    }
+    
+    pssa_result run() {
+        pssa_result result;
+        result.target = (int) S.edges.size();
+        start = std::chrono::steady_clock::now();
+        place();
+        anneal(result);
+        result.anneal_best = energy;
+        if (params.terminal_search) {
+            for (int round = 0; round < 3; round++) {
+                cleanup();
+                if (energy == result.target) break;
+                relink();
+            }
+            cleanup();
+        }
+        result.embedded = energy;
+        result.success = energy == result.target;
+        result.chain = chain;
+        return result;
+    };
+
+private:
+    // inc/decrement the count of realized edges between u and v
+    void bump(int u, int v, int d) {
+        int e = S.edge_id(u, v);
+        if (e < 0) return;
+        energy += int(hits[e]+d > 0) - int(hits[e] > 0);
+        hits[e] += d;
+    }
+
+    // add qubit q to the chain for v
+    void assign(int q, int v) {
+        for (int p : T.nbrs(q)) if (int u = owner[p]; u >= 0 && u != v) bump(u, v, +1);
+        owner[q] = v;
+        pos[q] = (int)chain[v].size();
+        chain[v].push_back(q);
+    }
+ 
+    // remove the qubit q from its chain
+    void unassign(int q) {
+        int v = owner[q];
+        for (int p : T.nbrs(q)) if (int u = owner[p]; u >= 0 && u != v) bump(u, v, -1);
+        auto &c = chain[v];
+        int p = c.back();
+        c[pos[q]] = p;
+        pos[p] = pos[q];
+        c.pop_back();
+        owner[q] = -1;
+    }
+    
+    // move qubit q into the chain of v
+    void move(int q, int v) {
+        if (owner[q] >= 0) unassign(q);
+        if (v >= 0) assign(q, v);
+    }
+
+    // energy change if source edge (u, v) is bumped by d
+    int pair_delta(int u, int v, int d) {
+        int e;
+        if (d == 0 || (e = S.edge_id(u, v)) < 0) return 0;
+        return int(hits[e] + d > 0) - int(hits[e] > 0);
+    }
+    
+    // energy change if qubit q is moved from its current owner to v
+    int delta_move(int q, int v) {
+        int u = owner[q];
+        for (int p: T.nbrs(q))
+            if (int w = owner[p]; w >= 0 && ++hits_u[w] == 1) hit_u.push_back(w);
+        int d = 0;
+        for (int r : hit_u) {
+            int &t = hits_u[r];
+            if (r != u && r != v) {
+                if (u >= 0) d += pair_delta(u, r, -t);
+                if (v >= 0) d += pair_delta(v, r,  t);
+                t = 0;
+            }
+        }
+        
+        if (u >= 0 && v >= 0) d += pair_delta(u, v, hits_u[u]-hits_u[v]);
+        for (int w: hit_u) hits_u[w] = 0;
+        hit_u.clear();
+        return d;
+    }
+
+    // can q be evicted from its chain without emptying or disconnecting it
+    bool removable(int q) {
+        int v = owner[q];
+        if (chain[v].size() <= 1) return false;
+        int deg = -1, root = -1;
+        ++now;
+        for (int p: T.nbrs(q)) if (owner[p] == v) time[p] = now, deg++, root=p;
+        // next line is AI-written and sus: it feels like we're holding on to an
+        // isolated node and it's fair to say yes this thing is removable
+        if (deg <= 0) return deg == 0;
+        // otherwise, we have a non-leaf and we need reach all the neighbors of q through a bfs
+        ++now;
+        time[q] = time[root] = now;
+        queue.assign(1, root);
+        for (size_t i = 0; i < queue.size(); i++) {
+            for (int p: T.nbrs(queue[i])) {
+                if (owner[p] != v || time[p] == now) continue;
+                if (time[p] == now-1) if (--deg == 0) return true;
+                time[p] = now;
+                queue.push_back(p);
+            }
+        }
+        return false;
+    }
+
+    // pick up all the edges in the guide partition
+    std::vector<std::pair<int, int>> guide_edges() {
+        std::vector<std::pair<int, int>> edges;
+        int seen=0, t0 = now;
+        for (auto &part: params.target_partition) {
+            now++;
+            for (int q: part) {
+                if (q < 0 || q >= T.n || time[q] > t0) goto fault;
+                ++seen, time[q]=now;
+                for (int p: T.nbrs(q)) if (time[p] == now) edges.emplace_back(p, q);
+            }
+        }
+        if (seen != (int)T.n) fault: throw std::invalid_argument("partition is invalid");
+        return edges;
+    }
+
+    // do a randomized Kruskal to make a moderately-random spanning forest
+    std::vector<std::pair<int, int>> guide_forest_edges() {
+        std::vector<std::pair<int, int>> edges = guide_edges();
+        std::vector<int> size(T.n, 1), root(T.n);
+        std::iota(root.begin(), root.end(), 0);
+        for (size_t i = edges.size(); i-->0;) {
+            std::swap(edges[i], edges[rng.below((int)i+1)]);
+            auto [x, y] = edges[i];
+            while (root[x] != x) root[x] = root[root[x]], x=root[x];
+            while (root[y] != y) root[y] = root[root[y]], y=root[y];
+            if (x == y) edges[i] = edges.back(), edges.pop_back();
+            else {
+                if (size[x] < size[y]) std::swap(x, y);
+                root[y] = x, size[x] += size[y];
+            }
+        }
+        return edges;
+    }
+
+    void place() {
+        std::vector<int> label(T.n);
+        std::iota(label.begin(), label.end(), 0);
+        std::vector<std::vector<int>> front(S.n);
+        for (size_t i = 0; i < S.n; i++) {
+            auto &q = label[T.n-i-1];
+            std::swap(q, label[rng.below((int)(T.n-i))]);
+            assign(q, (int)i);
+            for (int p: guide.nbrs(q)) if (owner[p] == -1) front[i].push_back(p);
+        }
+
+        auto expand = [&](int w) {
+            auto &f = front[w];
+            for (int i = (int)f.size(); i-->0;) {
+                if (owner[f[i]] >= 0) f[i] = f.back(), f.pop_back();
+            }
+            if (f.empty()) return false;
+            int i = rng.below((int)f.size());
+            int q = f[i];
+            assign(q, w);
+            f[i] = f.back(), f.pop_back();
+            for (int p: guide.nbrs(q)) if (owner[p] == -1) f.push_back(p);
+            return f.size() > 0;
+        };
+
+        std::vector<std::pair<int, int>> edges(S.edges);
+        while (edges.size()) {
+            for (int i = (int)edges.size(); i--;) {
+                int j = rng.below(i+1);
+                std::swap(edges[i], edges[j]);
+                auto [u, v] = edges[i];
+                if (!(expand(u) | expand(v))) {
+                    std::swap(edges[i], edges[edges.size()-1]);
+                    edges.pop_back();
+                }
+            }
+        }
+    }
+
+    // Schedule position step in [0, steps): the step count
+    double temperature(uint64_t step, uint64_t steps) const {
+        double half = steps / 2.0;
+        bool second = step >= half;
+        double frac = (second ? step - half : (double)step) / half;
+        return (second ? params.t1 : params.t0) * std::pow(params.decay, frac);
+    }
+
+    bool accept(int delta, double temp) {
+        return delta >= 0 || rng.uniform() < std::exp(delta / temp); 
+    }
+
+    // Shift: pick a qubit q to steal into a neigborizng variable u
+    bool shift_step(double temp, double p_any) {
+        int q = rng.below(T.n), p;
+        if (rng.uniform() < p_any) {
+            p = rng.pick(T.nbrs(q));
+        } else {
+            p = (guide.degree(q) == 0)?-1:rng.pick(guide.nbrs(q));
+        }
+        int v = owner[q], u;
+        if (p < 0 || (u=owner[p]) < 0 || u == v) return false;
+        if (v >= 0) {
+            if (params.degree_weighted) {
+                double du = chain[u].size() / std::max(1.0, (double)S.degree(u));
+                double dv = chain[v].size() / std::max(1.0, (double)S.degree(v));
+                if (rng.uniform() >= dv / (du + dv)) std::swap(u, v), std::swap(p, q);
+            }
+            if (!removable(q)) return false;
+        }
+        if (!accept(delta_move(q, u), temp)) return false;
+        move(q, u);
+        return true;
+    }
+
+    // Swap: swap chains u and w to realize source edge u ~ v
+    bool swap_step(double temp) {
+        auto [u, v] = rng.pick(S.edges);
+        if (rng.below(2)) std::swap(u, v);
+        int q = rng.pick(chain[v]);
+        int w = owner[rng.pick(T.nbrs(q))];
+        if (w < 0 || w == u || w == v) return false;
+        int delta = 0;
+        for (const int &x: S.nbrs(u)) if (x != w) delta -= hits[S.e(x)] > 0, hits_u[x] = 1;
+        for (const int &x: S.nbrs(w)) if (x != u) delta -= hits[S.e(x)] > 0, hits_w[x] = 1;
+        auto new_edges = [&](int x, std::vector<int>&hits_x) {
+            for (int p: chain[x])
+                for (int r: T.nbrs(p))
+                    if (int y = owner[r]; y >= 0 && y != x && hits_x[y] > 0)
+                        delta += ++hits_x[y] == 2;
+        };
+        new_edges(w, hits_u);
+        new_edges(u, hits_w);
+        bool go = accept(delta, temp);
+        if (go) {
+            for (const int &x: S.nbrs(u)) if (x != w) hits[S.e(x)] = hits_u[x]-1, hits_u[x]=0;
+            for (const int &x: S.nbrs(w)) if (x != u) hits[S.e(x)] = hits_w[x]-1, hits_w[x]=0;
+            energy += delta;
+            std::swap(chain[u], chain[w]);
+            for (int q: chain[u]) owner[q] = u;
+            for (int q: chain[w]) owner[q] = w;
+        } else {
+            for (int x: S.nbrs(u)) hits_u[x] = 0;
+            for (int x: S.nbrs(w)) hits_w[x] = 0;
+        }
+        return go;
+    }
+
+    // restore an ownership mapping from a past state
+    void load(const std::vector<int> &state) {
+        for (auto &c: chain) c.clear();
+        std::fill(hits.begin(), hits.end(), 0);
+        energy = 0;
+        for (int q = 0; q < (int)T.n; q++)
+            if ((owner[q] = state[q]) >= 0) 
+                pos[q] = (int)chain[state[q]].size(), chain[state[q]].push_back(q);
+        for (auto [p, q]: T.edges)
+            if (int u = state[p], v = state[q]; u >= 0 && v >= 0 && u != v)
+                if (int i = S.edge_id(u, v); i >= 0) energy += (++hits[i])==1;
+    }
+
+    void anneal(pssa_result& result) {
+        const int target = (int) S.edges.size();
+        const uint64_t steps = params.steps ? params.steps : (uint64_t)(params.steps_per_node * T.n);
+        int best = energy;
+        std::vector<int> best_state = owner;
+        uint64_t step = 0;
+        for (; step < steps && best < target; step++) {
+            double temp = temperature(step, steps);
+            double frac = (double)step / steps;
+            double p_any = params.p_any0 + (params.p_any1 - params.p_any0) * frac;
+            bool accepted = rng.uniform() < 1.0-frac ? shift_step(temp, p_any) : swap_step(temp);
+            if (accepted) {
+                ++ result.accepted;
+                if (energy > best) best = energy, best_state = owner;            
+            }
+        }
+        result.steps_run = step;
+        if (energy < best) load(best_state);
+    }
+
+    void cleanup() {
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (int q=0; q<T.n; q++) {
+                if (owner[q] >= 0 && removable(q) && delta_move(q, -1) == 0)
+                    unassign(q), changed=true;
+            }
+        }
+    }
+    
+    void relink() {
+        for (int e = 0; e < (int)S.edges.size(); e++) {
+            if (hits[e] > 0) continue;
+            auto [u, v] = S.edges[e];
+            ++now;
+            queue.clear();
+            for (int q: chain[u]) time[q] = now, parent[q] = -1, queue.push_back(q);
+            int hit = -1;
+            for (size_t i = 0; i < queue.size() && hit < 0; i++) {
+                int q = queue[i];
+                for (int p: T.nbrs(q)) {
+                    if (owner[p] == v && owner[q] < 0) { hit = q; break; }
+                    if (owner[p] < 0 && time[p] != now)
+                        time[p] = now, parent[p] = q, queue.push_back(p);
+                }
+            }
+            if (hit < 0) continue;
+            int length = 0;
+            for (int q = hit; q >= 0 && owner[q] < 0; q = parent[q]) length++;
+            length = (length + rng.below(2))/2;
+            for (int q = hit; q >= 0 && owner[q] < 0; q = parent[q]) assign(q, (length-->0)?v:u);
+        }
+    }
+};
+
+}//namespace pssa_embedding
+
