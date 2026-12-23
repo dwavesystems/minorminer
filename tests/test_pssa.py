@@ -487,5 +487,48 @@ class TestSelfLoops(unittest.TestCase):
         self.check([(0, 1), (1, 2)], list(nx.path_graph(8).edges) + [(99, 99)])
 
 
+class TestSwapMix(unittest.TestCase):
+    S, T = nx.complete_graph(30), dwave.graphs.chimera_graph(3)     # does not fit
+
+    def run_mix(self, p_swap=None, **kwargs):
+        if p_swap is not None:
+            kwargs["p_swap"] = p_swap
+        return pssa.find_embedding(self.S, self.T, random_seed=1, steps=20000,
+                                   return_faulty=True, return_info=True, **kwargs)
+
+    def test_default_is_a_quarter_rising_to_a_half(self):
+        self.assertEqual(self.run_mix(), self.run_mix(p_swap=(0.25, 0.5)))
+
+    def test_the_mix_has_an_effect_in_the_right_direction(self):
+        accepted = {ps: self.run_mix(ps)[2]["accepted"] for ps in [(0, 0), (1, 1), (0.25, 0.5)]}
+        self.assertEqual(len(set(accepted.values())), 3)
+        # on this instance a swap is accepted far more often than a shift; so a
+        # probability of a swap of 1 accepts more than 0, and a default in between
+        # does too, which fails if the probability is used as the shift probability
+        self.assertGreater(accepted[(1, 1)], accepted[(0.25, 0.5)])
+        self.assertGreater(accepted[(0.25, 0.5)], accepted[(0, 0)])
+
+    def test_the_start_and_end_are_not_exchanged(self):
+        ramp_up, ramp_down = self.run_mix((0, 1))[2], self.run_mix((1, 0))[2]
+        self.assertNotEqual(ramp_up["accepted"], ramp_down["accepted"])
+
+    def test_pure_shifts_and_pure_swaps_give_valid_chains(self):
+        for ps in [(0, 0), (1, 1), (0, 1), (1, 0)]:
+            with self.subTest(p_swap=ps):
+                chains, ok, info = self.run_mix(ps)
+                owners = [q for c in chains.values() for q in c]
+                self.assertEqual(len(owners), len(set(owners)))
+                for c in chains.values():
+                    self.assertTrue(nx.is_connected(self.T.subgraph(c)))
+
+    def test_easy_problem_solves_at_either_extreme(self):
+        S = nx.random_regular_graph(3, 16, seed=2)
+        T = dwave.graphs.pegasus_graph(4)
+        for ps in [(0, 0), (1, 1), (0.25, 0.5)]:
+            with self.subTest(p_swap=ps):
+                emb = pssa.find_embedding(S, T, random_seed=1, p_swap=ps)
+                self.assertTrue(verify_embedding(emb, S, T))
+
+
 if __name__ == "__main__":
     unittest.main()
