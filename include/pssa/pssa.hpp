@@ -76,6 +76,12 @@ struct pssa_parameters {
     double timeout = 0;                     // seconds from the start of run(); <= 0 means no limit
     uint64_t check_every = 4096;
     bool (*cancelled)() = nullptr;          // polled with the deadline; true stops the run
+    // shrink phase
+    bool shrink_phase = true;
+    uint64_t shrink_steps_per_node = 100;
+    double shrink_t0 = 160;
+    double shrink_t1 = 2;
+    double shrink_p_release = 0.3;
 };
 
 struct pssa_result {
@@ -87,6 +93,10 @@ struct pssa_result {
     uint64_t accepted = 0;
     int stopped = 0;                        // why the run ended early: 0 not, 1 timeout, 2 cancelled
     double annealing_time = 0;              // annealing time in seconds
+    double final_temperature = 0;           // temperature of the last annealing step
+    double shrink_time = 0;
+    uint64_t accepted_shrink = 0;
+    uint64_t shrink_steps_run = 0;
 };
 
 struct xorisho256 {  // xoshiro256**
@@ -143,8 +153,12 @@ public:
             throw std::invalid_argument("guide graph has no edges and p_any < 1");
         if (params.steps_per_node == 0 && params.steps == 0 && params.timeout <= 0)
             throw std::invalid_argument("need a time or step limit");
+        if (!(params.t1 > 0) || !(params.t0 >= params.t1) || !std::isfinite(params.t0))
+            throw std::invalid_argument("temperatures must satisfy 0 < t1 <= t0");
+        if (params.shrink_phase && params.shrink_steps_per_node == 0 && params.steps == 0 && params.timeout <= 0)
+            throw std::invalid_argument("need a time or step limit for shrink phase");
     }
-    
+
     pssa_result run() {
         pssa_result result;
         result.target = (int) S.edges.size();
@@ -160,6 +174,8 @@ public:
             }
             cleanup();
         }
+        if (params.shrink_phase && result.stopped == 0 && energy == result.target)
+            shrink(result);
         result.embedded = energy;
         result.success = energy == result.target;
         result.chain = chain;
@@ -443,9 +459,70 @@ private:
                 check_interrupt = params.check_every;
             }
         }
-        result.annealing_time = (result.stopped == 1)?elapsed_time:elapsed(begin);
+        // a schedule that the clock brought to its end ran out of time
+        if (!result.stopped && params.timeout > 0 && used >= params.timeout) result.stopped = 1;
+        result.annealing_time = elapsed(start) - began;
         result.steps_run = step;
+        result.final_temperature = temp;
         if (energy < best) load(best_state);
+    }
+
+    
+    
+    bool shrink_step(int &penalty, double temp) {
+        int q = rng.below(T.n), u = owner[q], v = -1;
+        if (u < 0 or rng.uniform() >= params.shrink_p_release) {
+            v = owner[rng.pick(T.nbrs(q))];
+            if (v < 0 or u == v) return false;
+        }
+        int delta = 0;
+        if (u >= 0) delta += 1 - 2*(int)chain[u].size();
+        if (v >= 0) delta += 1 + 2*(int)chain[v].size();
+        if (delta > 0 && rng.uniform() >= std::exp(-delta / temp)) return false;
+        if (u >= 0 && !removable(q)) return false;
+        if (delta_move(q, v) < 0) return false;
+        move(q, v);
+        penalty += delta;
+        return true;    
+    }
+    
+    void shrink(pssa_result &result) {
+        uint64_t steps = (uint64_t)(params.shrink_steps_per_node * T.n);
+        if (params.steps) {
+            if (params.steps <= result.steps_run || steps == 0) return;
+            steps = std::min(steps, params.steps - result.steps_run);
+        }
+        const double began = elapsed(start);
+        if (params.timeout > 0 && began >= params.timeout) return;      // no time left
+        const phase_budget budget{steps, params.timeout > 0 ? params.timeout - began : 0};
+        int penalty = 0, best_penalty, optimal_penalty=(int)S.n;
+        for (auto c: chain) penalty += (int)(c.size()*c.size());
+        best_penalty = penalty;
+        std::vector<int> best_state = owner;
+        uint64_t step = 0;
+        uint64_t check_interrupt = (params.cancelled || params.timeout)?params.check_every:0;
+        double used = 0;                        // seconds into this phase, as of the last poll
+        const double log_ratio = std::log(params.shrink_t1 / params.shrink_t0);
+
+        for (; penalty > optimal_penalty; step++) {
+            double frac = budget.progress(step, used);
+            if (frac >= 1) break;
+            double temp = params.shrink_t0 * std::exp(log_ratio*frac);
+            if (shrink_step(penalty, temp)) {
+                ++result.accepted_shrink;
+                if (penalty < best_penalty) best_penalty = penalty, best_state = owner;
+            }
+            if (--check_interrupt == 0) {
+                if (params.cancelled && params.cancelled()) { result.stopped = 2; ++step; break; }
+                used = elapsed(start) - began;
+                if (budget.seconds > 0 && used >= budget.seconds) { result.stopped = 1; ++step; break; }
+                check_interrupt = params.check_every;
+            }
+        }
+        if (!result.stopped && budget.seconds > 0 && used >= budget.seconds) result.stopped = 1;
+        result.shrink_time = elapsed(start) - began;
+        result.shrink_steps_run = step;
+        if (penalty > best_penalty) load(best_state);
     }
 
     void cleanup() {

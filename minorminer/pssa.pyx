@@ -38,8 +38,13 @@ by the embedding.  Two varieties of "move" are made: swaps, and shifts.
 In the shift move, guide edges are preferred earlier in the anneal according to
 the default parameters.
 
-Finally, there is a cleanup phase wherein unneccessary target nodes are removed
-and unrealzied edges are attempted.
+The temperature falls geometrically from ``t0`` to ``t1``, over a
+schedule set by a number of steps, by a time limit, or by both (see ``timeout``).
+
+The algorithm described in [1] includes a cleanup phase wherein unneccessary 
+target nodes are removed and unrealzied edges are attempted.  We also implement
+an annealing "shrink" phase where target nodes can be interchanged between
+adjacent chains, and with some probability, discarded instead.
 
 [1] https://arxiv.org/pdf/2004.03819
 """
@@ -84,6 +89,11 @@ cdef extern from "../include/pssa/pssa.hpp" namespace "pssa_embedding" nogil:
         double timeout
         uint64_t check_every
         cbool (*cancelled)() noexcept nogil
+        cbool shrink_phase
+        uint64_t shrink_steps_per_node
+        double shrink_t0
+        double shrink_t1
+        double shrink_p_release
 
     cdef cppclass pssa_result:
         cbool success
@@ -94,6 +104,12 @@ cdef extern from "../include/pssa/pssa.hpp" namespace "pssa_embedding" nogil:
         uint64_t steps_run
         uint64_t accepted
         int stopped
+        double annealing_time
+        double final_temperature
+        double shrink_time
+        uint64_t accepted_shrink
+        uint64_t shrink_steps_run
+        
 
 # The annealer holds references to its graphs and parameters and none of these types can be
 # copied, so one small function owns them for the duration of a run.
@@ -193,7 +209,8 @@ def topology_partition(T):
 def find_embedding(S, T, *, partition=None, random_seed=None, steps=None, steps_per_node=500,
                    temp=(1, 0.05), degree_weighted=True, p_any=(0.095, 0.487), 
                    p_swap=(0.25, 0.5), terminal_search=True, forest_guide=True, timeout=None,
-                   return_faulty=False, return_info=False):
+                   shrink_phase=True, shrink_steps_per_node=100, shrink_t0=160, shrink_t1=2,
+                   shrink_p_release=.3, return_faulty=False, return_info=False):
     """Find a minor embedding of ``S`` in ``T`` by swap-shift annealing.
 
     https://arxiv.org/pdf/2004.03819
@@ -240,6 +257,28 @@ def find_embedding(S, T, *, partition=None, random_seed=None, steps=None, steps_
 
         terminal_search (bool, optional, default=True):
             Run the final cleanup and relink step.
+
+        shrink_phase (bool, optional, default=True):
+            Once every source edge is realized, reduce the chain lengths by
+            annealing on the sum of squared chain lengths, never losing an
+            edge. The phase ends at the first of its step budget
+            (``shrink_steps_per_node``, limited to what is left of ``steps``) and
+            the time left of ``timeout``; its schedule follows whichever of the two
+            is further along. If ``steps`` is set and ``shrink_steps_per_node``
+            is zero there is no shrink phase; if ``steps`` is None and
+            ``shrink_steps_per_node`` is zero, the schedule is stretched over the
+            time left. A run that ended at the timeout or on a keyboard
+            interrupt before solving is not shrunk (it still gets the terminal
+            search).
+
+        shrink_steps_per_node (int, optional, default=100):
+            Shrink steps per target node.
+
+        shrink_temp (tuple, optional, default=(160, 2)):
+            Temperature at the start of the shrink phase.
+
+        shrink_p_release (double, optional, default=.3):
+            Probability that a target node is discarded from a chain
 
         forest_guide (bool, optional, default=True):
             Use a random spanning forest of each part as the guide; if False,
@@ -327,6 +366,10 @@ def find_embedding(S, T, *, partition=None, random_seed=None, steps=None, steps_
         raise ValueError("timeout must be non-negative or None")
     params.timeout = 0 if timeout is None else timeout
     params.cancelled = _interrupted
+    params.shrink_phase = shrink_phase
+    params.shrink_steps_per_node = shrink_steps_per_node
+    params.shrink_t0, params.shrink_t1 = shrink_temp
+    params.shrink_p_release = shrink_p_release
 
     with nogil:
         result = pssa_run(n_S, edges_S, n_T, edges_T, params)
@@ -354,5 +397,9 @@ def find_embedding(S, T, *, partition=None, random_seed=None, steps=None, steps_
         out += ({"embedded": result.embedded, "target": result.target,
                  "anneal_best": result.anneal_best, "steps_run": result.steps_run,
                  "accepted": result.accepted,
-                 "stopped": (None, "timeout", "interrupt")[result.stopped]},)
+                 "stopped": (None, "timeout", "interrupt")[result.stopped],
+                 "final_temperature": result.final_temperature,
+                 "annealing_time": result.annealing_time,  "shrink_time": result.shrink_time, 
+                 "accepted_shrink": result.accepted_shrink,
+                 "shrink_steps_run": result.shrink_steps_run,},)
     return out
