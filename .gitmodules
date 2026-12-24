@@ -1,3 +1,3 @@
 [submodule "external/glasgow-subgraph-solver"]
 	path = external/glasgow-subgraph-solver
-	url = git@github.com:boothby/glasgow-subgraph-solver.git
+	url = https://github.com/ciaranm/glasgow-subgraph-solver.git

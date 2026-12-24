@@ -61,19 +61,11 @@ cdef class _labeldict(dict):
         return self._label[k]
 
 
-cdef extern from "<atomic>" namespace "std" nogil:
-    cdef cppclass atomic_bool "std::atomic<bool>":
-        void store(bool)
-
 ctypedef void(*sig_handler)(int) 
 
 cdef extern from "<csignal>" nogil:
     cdef int SIGINT
     cdef sig_handler signal(int, sig_handler)
-
-cdef atomic_bool _interrupt_find_subgraph_q
-cdef void _interrupt_find_subgraph(int _):
-    _interrupt_find_subgraph_q.store(True)
 
 cdef extern from "<chrono>" namespace "std::chrono" nogil:
     cdef cppclass time_point[T]:
@@ -91,14 +83,40 @@ cdef extern from "<chrono>" namespace "std::chrono" nogil:
 cdef extern from "glasgow-subgraph-solver/gss/timeout.hh" namespace "gss" nogil:
     cppclass Timeout:
         Timeout(seconds)
+        void trigger_early_abort()
+
+cdef extern from "<atomic>" namespace "std" nogil:
+    cdef cppclass atomic_timeout_ptr "std::atomic<gss::Timeout*>":
+        Timeout *load()
+        void store(Timeout *)
+    cdef cppclass atomic_int "std::atomic<int>":
+        int load()
+        int fetch_add(int)
+        int fetch_sub(int)
+
+cdef extern from "<thread>" nogil:
+    void this_thread_yield "std::this_thread::yield"()
+
+# The timeout of the solve that Ctrl-C stops, or NULL when no solve is
+# running.
+cdef atomic_timeout_ptr _interrupt_timeout
+# How many SIGINT handlers are running; find_subgraph waits for 0 before
+# it frees the timeout.
+cdef atomic_int _interrupt_handlers_running
+cdef void _interrupt_find_subgraph(int _):
+    _interrupt_handlers_running.fetch_add(1)
+    cdef Timeout *timeout = _interrupt_timeout.load()
+    if timeout != NULL:
+        timeout.trigger_early_abort()
+    _interrupt_handlers_running.fetch_sub(1)
 
 cdef extern from "glasgow-subgraph-solver/gss/formats/input_graph.hh" nogil:
     cdef cppclass InputGraph:
-        InputGraph(int, bool, bool)
+        InputGraph(int, bool, bool, bool)
         void add_edge(int, int)
-        void add_directed_edge(int, int, string)
+        void add_directed_edge(int, int, string) except +
         void resize(int)
-        void set_vertex_label(int, string)
+        void set_vertex_label(int, string) except +
 
 cdef extern from "glasgow-subgraph-solver/gss/restarts.hh" namespace "gss" nogil:
     cdef cppclass RestartsSchedule:
@@ -112,11 +130,11 @@ cdef extern from "glasgow-subgraph-solver/gss/restarts.hh" namespace "gss" nogil
 
 cdef extern from "<memory>" namespace "std" nogil:
     cdef cppclass shared_ptr[T]:
-        pass
+        T *get()
     cdef cppclass unique_ptr[T]:
         pass
-    cdef shared_ptr[Timeout] make_shared_timeout "std::make_shared<gss::Timeout>"(seconds, atomic_bool)
-    cdef shared_ptr[InputGraph] make_shared[InputGraph](int, bool, bool)
+    cdef shared_ptr[Timeout] make_shared_timeout "std::make_shared<gss::Timeout>"(seconds) except +
+    cdef shared_ptr[InputGraph] make_shared[InputGraph](int, bool, bool, bool)
     cdef InputGraph deref "*"(shared_ptr[InputGraph])
     cdef unique_ptr[RestartsSchedule] make_no_restarts_schedule "std::make_unique<gss::NoRestartsSchedule>"()
     cdef unique_ptr[RestartsSchedule] make_luby_restarts_schedule "std::make_unique<gss::LubyRestartsSchedule>"(unsigned long long)
@@ -326,8 +344,12 @@ def find_subgraph(
     if edge_labels is None:
         edge_labels = (None, None)
 
-    cdef shared_ptr[InputGraph] source_g = make_shared[InputGraph](0, node_labels[0], edge_labels[0])
-    cdef shared_ptr[InputGraph] target_g = make_shared[InputGraph](0, node_labels[1], edge_labels[1])
+    # _read_graph adds directed edges whenever edge labels are given,
+    # which needs a directed InputGraph
+    cdef shared_ptr[InputGraph] source_g = make_shared[InputGraph](
+        0, node_labels[0], edge_labels[0], edge_labels[0] is not None)
+    cdef shared_ptr[InputGraph] target_g = make_shared[InputGraph](
+        0, node_labels[1], edge_labels[1], edge_labels[1] is not None)
 
     if seed is None:
         random = None
@@ -421,7 +443,7 @@ def find_subgraph(
     if cliques_on_supplementals is not _default_kwarg:
         params.clique_size_constraints_on_supplementals = cliques_on_supplementals
 
-    params.timeout = make_shared_timeout(make_seconds(timeout), _interrupt_find_subgraph_q)
+    params.timeout = make_shared_timeout(make_seconds(timeout))
     params.start_time = steady_clock_now()
 
     check_kwargs = {k: v for k, v in check_kwargs.items() if v is not _default_kwarg}
@@ -431,12 +453,17 @@ def find_subgraph(
     cdef HomomorphismResult result
     cdef sig_handler prev_handler
     if len(source_labels) + len(source_isolated) <= len(target_labels) + len(target_isolated) or injectivity != 'injective':
-        _interrupt_find_subgraph_q.store(False)
+        _interrupt_timeout.store(params.timeout.get())
         prev_handler = signal(SIGINT, _interrupt_find_subgraph)
         try:
             result = solve_sip_by_decomposition(deref(source_g), deref(target_g), params)
         finally:
             signal(SIGINT, prev_handler)
+            _interrupt_timeout.store(NULL)
+            # a handler on another thread may still hold the pointer;
+            # params frees the timeout
+            while _interrupt_handlers_running.load():
+                this_thread_yield()
         emb = dict((source_labels.label(s), target_labels.label(t)) for s, t in result.mapping)
     else:
         emb = {}

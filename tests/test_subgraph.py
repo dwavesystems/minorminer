@@ -1,4 +1,9 @@
 import random
+import signal
+import subprocess
+import sys
+import textwrap
+import time
 import unittest
 
 import dwave.graphs
@@ -40,6 +45,19 @@ class TestSubgraph(unittest.TestCase):
         c = nx.cubical_graph()
         emb = subgraph.find_subgraph(c, b)
         verify_embedding(as_embedding(emb), c, b)
+
+    def test_threads(self):
+        # threads > 1 runs Glasgow's threaded search, which syncs its
+        # threads on std::barrier
+        b = nx.complete_bipartite_graph(4, 4)
+        c = nx.cubical_graph()
+        emb = subgraph.find_subgraph(c, b, threads=2)
+        verify_embedding(as_embedding(emb), c, b)
+
+        # no solution; C5 reaches the threaded search, while K3 is
+        # rejected before any thread starts
+        emb = subgraph.find_subgraph(nx.cycle_graph(5), b, threads=2)
+        self.assertEqual(emb, {})
 
     def test_as_embedding(self):
         b = nx.complete_bipartite_graph(4, 4)
@@ -98,6 +116,41 @@ class TestSubgraph(unittest.TestCase):
         target.remove_node((7,7,0,0)) 
         emb = subgraph.find_subgraph(source, target, timeout=2)
         self.assertEqual(emb, {})
+
+    @unittest.skipIf(sys.platform == "win32", "SIGINT can't be sent to one process on Windows")
+    def test_ctrl_c(self):
+        # the same unsolvable problem as test_timeout, interrupted long
+        # before its timeout
+        code = textwrap.dedent("""
+            import dwave.graphs
+            from minorminer import subgraph
+            source = dwave.graphs.chimera_graph(8)
+            target = dwave.graphs.chimera_graph(15, coordinates=True)
+            target.remove_node((7,7,0,0))
+            print("start", flush=True)
+            print(subgraph.find_subgraph(source, target, timeout=60))
+            """)
+        # -P imports the installed minorminer, not the source folder in
+        # the current directory, which has no compiled modules
+        with subprocess.Popen([sys.executable, "-P", "-c", code], stdout=subprocess.PIPE, text=True) as p:
+            try:
+                self.assertEqual(p.stdout.readline(), "start\n")
+                time.sleep(1)
+                p.send_signal(signal.SIGINT)
+                out, _ = p.communicate(timeout=30)
+            finally:
+                p.kill()
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(out, "{}\n")
+
+    def test_invalid_labels(self):
+        # Glasgow rejects labels with whitespace or characters other
+        # than printable ASCII
+        g = nx.path_graph(3)
+        with self.assertRaisesRegex(RuntimeError, "vertex label"):
+            subgraph.find_subgraph(g, g, node_labels=({0: "a b"}, {}))
+        with self.assertRaisesRegex(RuntimeError, "edge label"):
+            subgraph.find_subgraph(g, g, edge_labels=({(0, 1): "a b"}, {}))
 
     def test_noninjective(self):
         # find a 2-coloring of Chimera!

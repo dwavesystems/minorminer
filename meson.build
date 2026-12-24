@@ -54,11 +54,15 @@ minorminer_dep = declare_dependency(
 # The Glasgow Subgraph Solver (a git submodule), compiled into the subgraph extension.
 # is_system gives -isystem on gcc/clang, so warnings from its headers are not reported there.
 glasgow_dep = declare_dependency(
-    include_directories: include_directories(
-        'external/',
-        'external/glasgow-subgraph-solver/',
-        is_system: true,
-    ),
+    include_directories: [
+        # not a system directory, so it is searched first and its headers replace Glasgow's
+        include_directories('external/glasgow-overrides/'),
+        include_directories(
+            'external/',
+            'external/glasgow-subgraph-solver/',
+            is_system: true,
+        ),
+    ],
     # this is a subset of the total source files, so we can't just use all of them
     sources: files(
         'external/glasgow-subgraph-solver/gss/clique.cc',
@@ -69,12 +73,15 @@ glasgow_dep = declare_dependency(
         'external/glasgow-subgraph-solver/gss/sip_decomposer.cc',
         'external/glasgow-subgraph-solver/gss/timeout.cc',
         'external/glasgow-subgraph-solver/gss/innards/cheap_all_different.cc',
+        'external/glasgow-subgraph-solver/gss/innards/clique_size_constraints.cc',
+        'external/glasgow-subgraph-solver/gss/innards/filter_activations.cc',
         'external/glasgow-subgraph-solver/gss/innards/graph_traits.cc',
         'external/glasgow-subgraph-solver/gss/innards/homomorphism_domain.cc',
         'external/glasgow-subgraph-solver/gss/innards/homomorphism_model.cc',
+        'external/glasgow-subgraph-solver/gss/innards/homomorphism_proofs.cc',
         'external/glasgow-subgraph-solver/gss/innards/homomorphism_searcher.cc',
         'external/glasgow-subgraph-solver/gss/innards/homomorphism_traits.cc',
-        'external/glasgow-subgraph-solver/gss/innards/lackey.cc',
+        'external/glasgow-subgraph-solver/gss/innards/supplemental_graphs.cc',
         'external/glasgow-subgraph-solver/gss/innards/svo_bitset.cc',
         'external/glasgow-subgraph-solver/gss/innards/thread_utils.cc',
         'external/glasgow-subgraph-solver/gss/innards/watches.cc',
