@@ -94,6 +94,17 @@ cdef extern from "../include/pssa/pssa.hpp" namespace "pssa_embedding" nogil:
         double shrink_t0
         double shrink_t1
         double shrink_p_release
+        double p_retract0
+        double p_retract1
+        double p_expand0
+        double p_expand1
+        double p_steiner0
+        double p_steiner1
+        double pool0
+        double pool1
+        int path_depth
+        int steiner_roots
+        double path_gate
 
     cdef cppclass pssa_result:
         cbool success
@@ -109,7 +120,9 @@ cdef extern from "../include/pssa/pssa.hpp" namespace "pssa_embedding" nogil:
         double shrink_time
         uint64_t accepted_shrink
         uint64_t shrink_steps_run
-        
+        uint64_t path_tried[3]
+        uint64_t path_accepted[3]
+
 
 # The annealer holds references to its graphs and parameters and none of these types can be
 # copied, so one small function owns them for the duration of a run.
@@ -209,8 +222,10 @@ def topology_partition(T):
 def find_embedding(S, T, *, partition=None, random_seed=None, steps=None, steps_per_node=500,
                    temp=(1, 0.05), degree_weighted=True, p_any=(0.095, 0.487), 
                    p_swap=(0.25, 0.5), terminal_search=True, forest_guide=True, timeout=None,
-                   shrink_phase=True, shrink_steps_per_node=100, shrink_t0=160, shrink_t1=2,
-                   shrink_p_release=.3, return_faulty=False, return_info=False):
+                   shrink_phase=True, shrink_steps_per_node=100, shrink_temp=(160, 2),
+                   shrink_p_release=.3, p_retract=(0.05, 0.05), p_expand=(0.05, 0.05),
+                   p_steiner=(0.02, 0.02), pool=(0.15, 0.15), path_depth=4, steiner_roots=3,
+                   path_gate=0.02, return_faulty=False, return_info=False):
     """Find a minor embedding of ``S`` in ``T`` by swap-shift annealing.
 
     https://arxiv.org/pdf/2004.03819
@@ -303,6 +318,47 @@ def find_embedding(S, T, *, partition=None, random_seed=None, steps=None, steps_
             is consumed and the best embedding so far is returned
             (``info["stopped"]`` is ``"interrupt"``).
 
+        p_retract (tuple, optional, default=(0.05, 0.05)):
+            Probability that a step is a *retract* move, at the start and end of
+            annealing (linear in between): a random chain frees the nodes that no
+            realized source edge needs. It never loses an edge. This creates the
+            pool of free target nodes that *expand* and *steiner* work with, and
+            it is skipped while the free fraction is at least ``pool``. The three
+            path moves are on by default; set all three probabilities to 0 to
+            turn them off.
+
+        p_expand (tuple, optional, default=(0.05, 0.05)):
+            Probability that a step is an *expand* move: the two chains of a
+            random unrealized source edge are joined through at most
+            ``path_depth`` free target nodes, the path split between them. It
+            never loses an edge.
+
+        p_steiner (tuple, optional, default=(0.02, 0.02)):
+            Probability that a step is a *steiner* move: a random chain is
+            rebuilt from its own nodes and free nodes as the smallest of
+            ``steiner_roots`` shortest-path trees that touch its source
+            neighbors. It is accepted if it touches more neighbors than the
+            chain realizes now, or as many with no more nodes, and otherwise by
+            the usual annealing rule.  This is similar to the chainlength
+            improvement move of :func:`minorminer.find_embedding`.
+
+        pool (tuple, optional, default=(0.15, 0.15)):
+            Free fraction of the target nodes, at the start and end of annealing,
+            above which *retract* is skipped.
+
+        path_depth (int, optional, default=4):
+            Most free nodes on an *expand* path or a *steiner* branch.
+
+        steiner_roots (int, optional, default=3):
+            Number of candidate roots tried by each *steiner* move.
+
+        path_gate (float, optional, default=0.02):
+            The path moves are only tried while the source edges still unrealized
+            are at most this fraction of all source edges, so a small value
+            keeps them for the end game. A gate of 1 never closes. In short
+            benchmarks on dense Chimera sources the small default found
+            embeddings in the least time.
+
         return_faulty (bool, optional, default=False):
             Return the chains even when some source edges are not realized,
             as a 2-tuple ``(chains, success)``.
@@ -325,8 +381,11 @@ def find_embedding(S, T, *, partition=None, random_seed=None, steps=None, steps_
         ``(chains, [success], [info])`` holding the requested extras in that order.
 
     Raises:
-        ValueError: If ``partition`` is not a partition of the nodes of ``T``, or
-            ``timeout`` is negative.
+        ValueError: If ``partition`` is not a partition of the nodes of ``T``,
+            ``timeout`` is negative, or the path move parameters are out of range
+            (probabilities and ``path`` in [0, 1], each end's path move
+            probabilities summing to at most 1, ``path_depth`` and
+            ``steiner_roots`` positive, ``path_gate`` nonnegative).
     """
     cdef pssa_parameters params
     cdef vector[pair[int, int]] edges_S, edges_T
@@ -370,6 +429,13 @@ def find_embedding(S, T, *, partition=None, random_seed=None, steps=None, steps_
     params.shrink_steps_per_node = shrink_steps_per_node
     params.shrink_t0, params.shrink_t1 = shrink_temp
     params.shrink_p_release = shrink_p_release
+    params.p_retract0, params.p_retract1 = p_retract
+    params.p_expand0, params.p_expand1 = p_expand
+    params.p_steiner0, params.p_steiner1 = p_steiner
+    params.pool0, params.pool1 = pool
+    params.path_depth = path_depth
+    params.steiner_roots = steiner_roots
+    params.path_gate = path_gate
 
     with nogil:
         result = pssa_run(n_S, edges_S, n_T, edges_T, params)
@@ -401,5 +467,8 @@ def find_embedding(S, T, *, partition=None, random_seed=None, steps=None, steps_
                  "final_temperature": result.final_temperature,
                  "annealing_time": result.annealing_time,  "shrink_time": result.shrink_time, 
                  "accepted_shrink": result.accepted_shrink,
-                 "shrink_steps_run": result.shrink_steps_run,},)
+                 "shrink_steps_run": result.shrink_steps_run,
+                 # (proposed, accepted) for each path move
+                 "path_moves": {name: (result.path_tried[i], result.path_accepted[i])
+                                for i, name in enumerate(("retract", "expand", "steiner"))},},)
     return out

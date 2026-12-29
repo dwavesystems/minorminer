@@ -68,20 +68,42 @@ struct pssa_parameters {
     uint64_t seed = 1;
     std::vector<std::vector<int>> target_partition;
     bool forest_guide = true;
-    // Deadline and cancellation, checked every `check_every` annealing steps (never inside a
-    // step, so the state is a valid embedding-in-progress whenever annealing stops).  When
-    // both steps and steps_per_node are zero, the annealing schedule is stretched to the
-    // length of the timeout, and check_every determines the granularity of the annealing
-    // schedule.
+
+    // Deadline and cancellation, checked every `check_every` steps (never inside a step, so the
+    // state is a valid embedding-in-progress whenever a phase stops).  The clock is read at the same
+    // times, so check_every is also the granularity with which a schedule follows the clock.
     double timeout = 0;                     // seconds from the start of run(); <= 0 means no limit
     uint64_t check_every = 4096;
     bool (*cancelled)() = nullptr;          // polled with the deadline; true stops the run
-    // shrink phase
+
+    // shrink phase: shrink_steps_per_node * |V(T)| steps, of which no more than what is left of `steps`
+    // (none if `steps` is set and shrink_steps_per_node is zero), and the time left of `timeout`.  With
+    // neither limit on the steps (shrink_steps_per_node and `steps` both zero) the schedule is stretched
+    // over the time left.
     bool shrink_phase = true;
     uint64_t shrink_steps_per_node = 100;
     double shrink_t0 = 160;
     double shrink_t1 = 2;
     double shrink_p_release = 0.3;
+
+    // Shortest-path moves.  Plain shifts only ever claim free target nodes, so there are few for
+    // anything to work with; `retract` frees nodes, `expand` and `steiner` consume them.  Each
+    // p_* is the probability that a step is that move, linear in progress from *0 to *1; what
+    // is left goes to swaps and shifts.  All three zero turns the moves off.
+    //   retract: free the nodes of a random chain that no realized edge needs (never loses an
+    //            edge), only while the free fraction of T is below pool0 -> pool1;
+    //   expand:  join the chains of a random unrealized edge through at most path_depth free nodes;
+    //   steiner: rebuild a random chain from its own and free nodes as the smallest of
+    //            steiner_roots shortest-path trees touching its source neighbors.
+    // path_gate: the moves are only tried while the unrealized edges are at most this fraction
+    // of all source edges, which keeps them for the end game.
+    double p_retract0 = 0.05, p_retract1 = 0.05;
+    double p_expand0 = 0.05, p_expand1 = 0.05;
+    double p_steiner0 = 0.02, p_steiner1 = 0.02;
+    double pool0 = 0.15, pool1 = 0.15;
+    int path_depth = 4;
+    int steiner_roots = 3;
+    double path_gate = 0.02;
 };
 
 struct pssa_result {
@@ -97,6 +119,8 @@ struct pssa_result {
     double shrink_time = 0;
     uint64_t accepted_shrink = 0;
     uint64_t shrink_steps_run = 0;
+    uint64_t path_tried[3] = {0, 0, 0};     // path moves proposed, in the order retract, expand, steiner
+    uint64_t path_accepted[3] = {0, 0, 0};  // ... and accepted
 };
 
 struct xorisho256 {  // xoshiro256**
@@ -135,17 +159,25 @@ class embedder {
     std::vector<std::vector<int>> chain;    // source node -> target nodes
     std::vector<int> hits;                  // source edge -> #target edges between its chains
     int energy = 0;                         // #source edges with hits > 0
+    std::vector<int> hit_u, hits_u, hit_w, hits_w;  // scratch
+
+    // shortest-path moves
+    bool path_on = false;
+    int nfree;                               // #unowned target nodes
+    uint64_t path_tried[3] = {0, 0, 0}, path_accepted[3] = {0, 0, 0};
+    std::vector<int> depth;                      // scratch for grow_tree
+    std::vector<int> missing;                    // bad cache for unrealized source edges
+    int missing_age = 0;
+
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();   // of run(); `timeout` counts from here
 
-    std::vector<int> hit_u, hits_u, hit_w, hits_w;  // scratch, indexed by source node
-    
 public:
     embedder(const graph& S, const graph& T, const pssa_parameters &p) : 
         rng(p.seed), time(T.n, 0), params(p), parent(T.n, -1),
         S(S), T(T), guide(T.n, params.forest_guide?guide_forest_edges():guide_edges()),
         owner(T.n, -1), pos(T.n, 0),
         chain(S.n), hits(S.edges.size(), 0),
-        hits_u(S.n, 0), hits_w(S.n, 0) {
+        hits_u(S.n, 0), hits_w(S.n, 0), nfree(T.n), depth(T.n) {
         for (size_t q = T.n; q--;)
             if (T.degree(q) == 0) throw std::invalid_argument("target graph has isolated nodes");
         if (S.n > T.n) throw std::invalid_argument("source graph larger than target graph");
@@ -157,6 +189,21 @@ public:
             throw std::invalid_argument("temperatures must satisfy 0 < t1 <= t0");
         if (params.shrink_phase && params.shrink_steps_per_node == 0 && params.steps == 0 && params.timeout <= 0)
             throw std::invalid_argument("need a time or step limit for shrink phase");
+        auto prob = [](double x) { return x >= 0 && x <= 1; };  // false for NaN
+        if (!prob(params.p_retract0) || !prob(params.p_retract1) || !prob(params.p_expand0) ||
+            !prob(params.p_expand1) || !prob(params.p_steiner0) || !prob(params.p_steiner1) ||
+            !prob(params.pool0) || !prob(params.pool1))
+            throw std::invalid_argument("pool move probabilities and pool sizes must be in [0, 1]");
+        if (params.p_retract0 + params.p_expand0 + params.p_steiner0 > 1 ||
+            params.p_retract1 + params.p_expand1 + params.p_steiner1 > 1)
+            throw std::invalid_argument("pool move probabilities must sum to at most 1");
+        path_on = (params.p_retract0 > 0 || params.p_retract1 > 0 || params.p_expand0 > 0 ||
+                       params.p_expand1 > 0 || params.p_steiner0 > 0 || params.p_steiner1 > 0);
+        if (path_on) {
+            if (params.path_depth < 1) throw std::invalid_argument("path_depth must be positive");
+            if (params.steiner_roots < 1) throw std::invalid_argument("steiner_roots must be positive");
+            if (!(params.path_gate >= 0)) throw std::invalid_argument("path_gate must be nonnegative");
+        }
     }
 
     pssa_result run() {
@@ -166,6 +213,7 @@ public:
         place();
         anneal(result);
         result.anneal_best = energy;
+        for (int m = 0; m < 3; m++) result.path_tried[m] = path_tried[m], result.path_accepted[m] = path_accepted[m];
         if (params.terminal_search && result.stopped != 2) {  // a timeout still gets its cleanup, a cancel does not
             for (int round = 0; round < 3; round++) {
                 cleanup();
@@ -197,6 +245,7 @@ private:
         owner[q] = v;
         pos[q] = (int)chain[v].size();
         chain[v].push_back(q);
+        --nfree;
     }
  
     // remove the qubit q from its chain
@@ -209,6 +258,7 @@ private:
         pos[p] = pos[q];
         c.pop_back();
         owner[q] = -1;
+        ++nfree;
     }
     
     // move qubit q into the chain of v
@@ -409,14 +459,143 @@ private:
         return go;
     }
 
+    // shortest-path moves
+
+    // collect (already-connected or all) S-neighbors of v
+    int mark_terminals(int v, bool all_terminals) {
+        int n = 0;
+        for (const int &u: S.nbrs(v)) {
+            bool connect = all_terminals || hits[S.e(u)] > 0;
+            hits_u[u] = connect?1:-1;
+            n += connect;
+        }
+        return n;
+    }
+
+    // shortest-path tree for chain v, grown from root through the chain of v
+    // and if use_free, through free nodes (up to cap free nodes per terminal)
+    int grow_tree(int v, int root, bool use_free, int cap, int nterm) {
+        ++now, queue.assign(1, root);
+        time[root] = now, parent[root] = -1, depth[root] = owner[root] < 0;
+        int reached = 0;
+        for (size_t i = 0; i < queue.size() && reached < nterm; i++) {
+            int q = queue[i];
+            auto nb = T.nbrs(q);
+            bool hit = false;
+            for (int p: nb)
+                if (int u = owner[p]; u >= 0 && u != v && hits_u[u] == 1)
+                    hits_u[u] = 0, ++reached, hit = true;
+            if (hit) hit_u.push_back(q);
+            if (reached >= nterm) continue;
+            int d = (int)nb.size(), j0 = rng.below(d);  // random rotation, so ties break at random
+            for (int j = 0; j < d; j++) {
+                int p = nb[(j0 + j) % d];
+                if (time[p] == now) continue;
+                if (owner[p] == v) depth[p] = depth[q];
+                else if (use_free && owner[p] < 0 && depth[q] < cap) depth[p] = depth[q] + 1;
+                else continue;
+                time[p] = now, parent[p] = q, queue.push_back(p);
+            }
+        }
+        queue.clear();
+        if (hit_u.empty()) time[root] = ++now, queue.push_back(root);
+        else {
+            // fill up queue with the ancestry of each branch, taking care with the ancestry
+            // of the first (using special timestamp t0) so that we can trim off a vestigal root
+            auto t0 = (now += 2) - 1;
+            int top = hit_u[0], taildepth = 0;
+            time[top] = now, queue.push_back(top), depth[top] = 0;
+            for (int q = parent[top]; q >= 0; q = parent[q]) time[q] = t0, depth[q] = ++taildepth;
+            taildepth = 0;
+            for (int j = hit_u.size(); j-->1;) {
+                int q = hit_u[j];
+                for (; q >= 0 && time[q] < t0; q = parent[q])
+                    time[q] = now, queue.push_back(q);
+                if (q >= 0 && time[q] == t0) taildepth = std::max(depth[q], taildepth);
+            }
+            for (int q = parent[top]; q >= 0 && depth[q] <= taildepth; q = parent[q])
+                time[q] = now, queue.push_back(q);
+            hit_u.clear();
+        }
+        for (const int u: S.nbrs(v)) hits_u[u] = 0;
+        return reached;
+    }
+
+    // A random source edge that is not realized, or -1.  The list is rebuilt when it runs dry and
+    // every 256 calls; entries realized since are dropped as they are drawn.
+    int pick_missing() {
+        if (++missing_age >= 256) missing.clear(), missing_age = 0;
+        for (int pass = 0; pass < 2; pass++) {
+            while (!missing.empty()) {
+                int i = rng.below((int)missing.size()), e = missing[i];
+                if (hits[e] == 0) return e;
+                missing[i] = missing.back(), missing.pop_back();
+            }
+            for (int e = 0; e < (int)S.edges.size(); e++) if (hits[e] == 0) missing.push_back(e);
+            if (missing.empty()) return -1;
+        }
+        return -1;
+    }
+
+    // Retract: free the nodes of a random chain that no realized edge needs.  Never loses an edge.
+    bool retract_step(double pool) {
+        if (nfree >= pool * T.n || S.n == 0) return false;
+        int v = rng.below((int)S.n);
+        auto &c = chain[v];
+        size_t before = c.size();
+        if (before <= 1) return false;
+        grow_tree(v, rng.pick(c), false, 0, mark_terminals(v, false));
+        for (size_t i = before; i--;) if (int q = c[i]; time[q] != now) unassign(q);
+        return c.size() < before;
+    }
+
+    bool expand_step() { return link_edge<true>(pick_missing()); }
+
+    // tear-up and replace a single chain, taking the best of a small number of candidates
+    // built by collecting shortest-paths from neighboring chains to a random root.  The root
+    // may be a node of the chain, or a free neighbor thereof -- this approach is largely
+    // the minorminer.find_embedding chainlength improvement strategy
+    bool steiner_step(double temp) {
+        int v = rng.below((int)S.n);
+        int old_reached = 0;
+        for (const int &w: S.nbrs(v)) old_reached += hits[S.e(w)] > 0;
+        size_t old_size = chain[v].size();
+        std::vector<int> best;
+        int best_reached = -1;
+        for (int r = 0; r < params.steiner_roots; r++) {
+            int root = rng.pick(chain[v]);
+            if (rng.below(2)) {
+                auto nb = T.nbrs(root);
+                int d = (int)nb.size(), j0 = rng.below(d);
+                for (int j = 0; j < d; j++)
+                    if (int p = nb[(j0 + j) % d]; owner[p] < 0) { root = p; break; }
+            }
+            int reached = grow_tree(v, root, true, params.path_depth, mark_terminals(v, true));
+            if (reached > best_reached || (reached == best_reached && queue.size() < best.size()))
+                best_reached = reached, best = queue;
+        }
+        int delta = best_reached - old_reached;  // exact: the tree touches best_reached neighbors, no others
+        if (delta == 0 ? best.size() > old_size : !accept(delta, temp)) return false;
+        ++now;
+        for (int q: best) time[q] = now;
+        if (best.size() == old_size && std::all_of(best.begin(), best.end(), [&](int q) { return owner[q] == v; }))
+            return false;  // the same chain again
+        for (size_t i = chain[v].size(); i--;) if (int q = chain[v][i]; time[q] != now) unassign(q);
+        for (int q: best) if (owner[q] != v) assign(q, v);
+        return true;
+    }
+
     // restore an ownership mapping from a past state
     void load(const std::vector<int> &state) {
         for (auto &c: chain) c.clear();
         std::fill(hits.begin(), hits.end(), 0);
         energy = 0;
-        for (int q = 0; q < (int)T.n; q++)
-            if ((owner[q] = state[q]) >= 0) 
+        nfree = 0;
+        for (int q = 0; q < (int)T.n; q++) {
+            nfree += (owner[q] = state[q]) < 0;
+            if (owner[q] >= 0)
                 pos[q] = (int)chain[state[q]].size(), chain[state[q]].push_back(q);
+        }
         for (auto [p, q]: T.edges)
             if (int u = state[p], v = state[q]; u >= 0 && v >= 0 && u != v)
                 if (int i = S.edge_id(u, v); i >= 0) energy += (++hits[i])==1;
@@ -425,6 +604,8 @@ private:
     static double elapsed(std::chrono::steady_clock::time_point begin) {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
     }
+
+    static double lin(double a, double b, double frac) { return a + (b - a) * frac; }
 
     void anneal(pssa_result& result) {
         const int target = (int) S.edges.size();
@@ -439,15 +620,27 @@ private:
         double used = began;                    // seconds into the run, as of the last poll
         double frac = 0, temp = temperature(0);
         for (; best < target; step++) {
-            double frac;
-            if (steps) {
-                if (step >= steps) break;
-                frac = (step / (double)steps);
-            } else frac = elapsed_time / params.timeout;
-            double temp = temperature(frac);
-            double p_any = params.p_any0 + (params.p_any1 - params.p_any0) * frac;
-            double p_swap = params.p_swap0 + (params.p_swap1 - params.p_swap0) * frac;
-            bool accepted = rng.uniform() < p_swap ? swap_step(temp) : shift_step(temp, p_any);
+            frac = budget.progress(step, used);
+            if (frac >= 1) break;
+            temp = temperature(frac);
+            double p_any = lin(params.p_any0, params.p_any1, frac);
+            double p_swap = lin(params.p_swap0, params.p_swap1, frac);
+            int m = -1;  // path move: 0 retract, 1 expand, 2 steiner, -1 none
+            if (path_on) {
+                double ps = lin(params.p_steiner0, params.p_steiner1, frac),
+                       pe = lin(params.p_expand0, params.p_expand1, frac),
+                       pr = lin(params.p_retract0, params.p_retract1, frac), x = rng.uniform();
+                m = x < ps ? 2 : x < ps + pe ? 1 : x < ps + pe + pr ? 0 : -1;
+                if (target - energy > params.path_gate * target) m = -1;  // too far from a solution
+            }
+            bool accepted;
+
+            if (m == 2) accepted = steiner_step(temp);
+            else if (m == 1) accepted = expand_step();
+            else if (m == 0) accepted = retract_step(lin(params.pool0, params.pool1, frac));
+            else accepted = rng.uniform() < p_swap ? swap_step(temp) : shift_step(temp, p_any);
+            if (m >= 0) ++path_tried[m], path_accepted[m] += accepted;
+
             if (accepted) {
                 ++ result.accepted;
                 if (energy > best) best = energy, best_state = owner;            
@@ -535,29 +728,33 @@ private:
         }
     }
     
-    void relink() {
-        for (int e = 0; e < (int)S.edges.size(); e++) {
-            if (hits[e] > 0) continue;
-            auto [u, v] = S.edges[e];
-            ++now;
-            queue.clear();
-            for (int q: chain[u]) time[q] = now, parent[q] = -1, queue.push_back(q);
-            int hit = -1;
-            for (size_t i = 0; i < queue.size() && hit < 0; i++) {
-                int q = queue[i];
-                for (int p: T.nbrs(q)) {
-                    if (owner[p] == v && owner[q] < 0) { hit = q; break; }
-                    if (owner[p] < 0 && time[p] != now)
-                        time[p] = now, parent[p] = q, queue.push_back(p);
+    template<bool bounded>
+    bool link_edge (int e) {
+        if (hits[e] > 0) return false;
+        auto [u, v] = S.edges[e];
+        ++now;
+        queue.clear();
+        for (int q: chain[u])
+        	time[q] = now, parent[q] = -1, queue.push_back(q), depth[q] = 0;
+        int hit = -1;
+        for (size_t i = 0; i < queue.size() && hit < 0; i++) {
+            int q = queue[i];
+            for (int p: T.nbrs(q)) {
+                if (owner[p] == v) { hit = q; break; }
+                if (owner[p] < 0 && time[p] != now) {
+                    time[p] = now, parent[p] = q, depth[p] = depth[q] + 1;
+                    if (!bounded || depth[p] <= params.path_depth)
+                        queue.push_back(p);
                 }
             }
-            if (hit < 0) continue;
-            int length = 0;
-            for (int q = hit; q >= 0 && owner[q] < 0; q = parent[q]) length++;
-            length = (length + rng.below(2))/2;
-            for (int q = hit; q >= 0 && owner[q] < 0; q = parent[q]) assign(q, (length-->0)?v:u);
         }
+        if (hit < 0) return false;
+        int length = (depth[hit] + rng.below(2))/2;
+        for (int q = hit; q >= 0 && owner[q] < 0; q = parent[q]) assign(q, (length-->0)?v:u);
+        return true;
     }
+
+    void relink() { for (int e = 0; e < (int)S.edges.size(); e++) link_edge<false>(e); }
 };
 
 }//namespace pssa_embedding
