@@ -551,6 +551,10 @@ class TestShrink(unittest.TestCase):
     def size(emb):
         return sum(len(c) for c in emb.values())
 
+    @staticmethod
+    def sumsq(emb):
+        return sum(len(c) ** 2 for c in emb.values())      # what the shrink phase minimizes
+
     def assertValid(self, emb):
         self.assertTrue(verify_embedding(emb, self.S, self.T))
         used = [q for c in emb.values() for q in c]
@@ -574,7 +578,9 @@ class TestShrink(unittest.TestCase):
                 on, ok, _ = self.run_easy(shrink_steps_per_node=spn)
                 self.assertTrue(ok)
                 self.assertValid(on)
-                self.assertLessEqual(self.size(on), self.size(off))
+                # the shrink phase minimizes the sum of squared chain sizes, and may trade a node
+                # more in total for a better balance, so that is what it never makes worse
+                self.assertLessEqual(self.sumsq(on), self.sumsq(off))
 
     def test_more_steps_shrink_more(self):
         short = self.size(self.run_easy(shrink_steps_per_node=20)[0])
@@ -699,6 +705,175 @@ class TestShrink(unittest.TestCase):
         # nothing to shrink: every node is its own chain
         emb = pssa.find_embedding(nx.empty_graph(3), nx.path_graph(5), random_seed=1)
         self.assertEqual(sorted(len(c) for c in emb.values()), [1, 1, 1])
+
+
+class TestPathMoves(unittest.TestCase):
+    """Retract, expand and steiner: the shortest-path moves, and the gate on them."""
+    S, T = nx.complete_graph(18), dwave.graphs.chimera_graph(4)     # does not quite fit
+    HARD_S, HARD_T = nx.complete_graph(30), dwave.graphs.chimera_graph(3)     # nowhere near
+    OFF = dict(p_retract=(0, 0), p_expand=(0, 0), p_steiner=(0, 0))
+    NAMES = ("retract", "expand", "steiner")
+
+    def run_path(self, S=None, T=None, **kwargs):
+        kwargs.setdefault("steps", 20000)
+        kwargs.setdefault("path_gate", 1.0)         # open, so that the moves are tried throughout
+        kwargs.setdefault("random_seed", 1)
+        return pssa.find_embedding(self.S if S is None else S, self.T if T is None else T,
+                                   return_faulty=True, return_info=True, **kwargs)
+
+    def only(self, name, p=0.2, **kwargs):
+        return dict(self.OFF, **{"p_" + name: (p, p)}, **kwargs)
+
+    def assertValidChains(self, chains, S, T):
+        """Disjoint, connected, and returns the number of source edges the chains realize."""
+        used = [q for c in chains.values() for q in c]
+        self.assertEqual(len(used), len(set(used)))
+        owner = {q: v for v, c in chains.items() for q in c}
+        for v, c in chains.items():
+            self.assertTrue(nx.is_connected(T.subgraph(c)))
+        return sum(any(owner.get(x) == v for q in chains[u] for x in T[q]) for u, v in S.edges)
+
+    def test_all_three_moves_are_tried_and_accepted(self):
+        _, _, info = self.run_path()
+        self.assertEqual(set(info["path_moves"]), set(self.NAMES))
+        for name in self.NAMES:
+            tried, accepted = info["path_moves"][name]
+            self.assertGreater(tried, 0, name)
+            self.assertGreater(accepted, 0, name)
+            self.assertLessEqual(accepted, tried, name)
+
+    def test_off_means_off(self):
+        a = self.run_path(**self.OFF)
+        b = self.run_path(**self.OFF)
+        self.assertEqual(a[0], b[0])
+        for key in ("embedded", "steps_run", "accepted"):
+            self.assertEqual(a[2][key], b[2][key])
+        for name in self.NAMES:
+            self.assertEqual(a[2]["path_moves"][name], (0, 0))
+
+    def test_each_move_alone_gives_valid_chains(self):
+        for name in self.NAMES:
+            for S, T in [(self.S, self.T), (self.HARD_S, self.HARD_T)]:
+                with self.subTest(move=name, source=S.number_of_nodes()):
+                    chains, ok, info = self.run_path(S, T, **self.only(name))
+                    self.assertEqual(self.assertValidChains(chains, S, T), info["embedded"])
+                    self.assertGreater(info["path_moves"][name][0], 0)
+                    for other in set(self.NAMES) - {name}:
+                        self.assertEqual(info["path_moves"][other], (0, 0))
+
+    def test_heavy_use_gives_valid_chains(self):
+        kw = dict(p_retract=(0.3, 0.1), p_expand=(0.3, 0.3), p_steiner=(0.3, 0.5), pool=(0.5, 0.1),
+                  path_depth=8, steiner_roots=6, p_swap=(0, 0))
+        chains, ok, info = self.run_path(**kw)
+        self.assertEqual(self.assertValidChains(chains, self.S, self.T), info["embedded"])
+
+    def test_valid_chains_over_seeds_and_targets(self):
+        cases = [(nx.random_regular_graph(3, 40, seed=1), dwave.graphs.pegasus_graph(3)),
+                 (nx.gnp_random_graph(30, 0.3, seed=2), dwave.graphs.zephyr_graph(3)),
+                 (nx.grid_2d_graph(6, 6), dwave.graphs.chimera_graph(6)),
+                 (nx.complete_graph(8), dwave.graphs.chimera_graph(4))]
+        for S, T in cases:
+            for seed in range(3):
+                with self.subTest(source=S.number_of_nodes(), target=T.number_of_nodes(), seed=seed):
+                    chains, ok, info = pssa.find_embedding(
+                        S, T, random_seed=seed, steps=300, return_faulty=True, return_info=True,
+                        path_gate=1.0, p_retract=(0.1, 0.05), p_expand=(0.1, 0.1), p_steiner=(0.05, 0.05))
+                    self.assertEqual(self.assertValidChains(chains, S, T), info["embedded"])
+                    self.assertEqual(ok, info["embedded"] == S.number_of_edges())
+
+    def test_easy_problem_solves_with_the_moves(self):
+        S, T = nx.random_regular_graph(3, 20, seed=2), dwave.graphs.chimera_graph(4)
+        for kw in ({}, dict(path_gate=0.05), dict(p_retract=(0.2, 0.2), p_expand=(0.2, 0.2), p_steiner=(0.2, 0.2))):
+            with self.subTest(**kw):
+                emb = pssa.find_embedding(S, T, random_seed=1, **kw)
+                self.assertTrue(verify_embedding(emb, S, T))
+
+    def test_trivial_sources(self):
+        T = dwave.graphs.chimera_graph(2)
+        for S in (nx.empty_graph(1), nx.empty_graph(5), nx.path_graph(2), nx.path_graph(3)):
+            with self.subTest(nodes=S.number_of_nodes(), edges=S.number_of_edges()):
+                emb = pssa.find_embedding(S, T, random_seed=1, steps=2000, path_gate=1.0)
+                self.assertTrue(verify_embedding(emb, S, T))
+
+    def test_deterministic(self):
+        a, b = self.run_path(), self.run_path()
+        self.assertEqual(a[0], b[0])
+        self.assertEqual(a[2]["path_moves"], b[2]["path_moves"])
+        self.assertEqual(a[2]["accepted"], b[2]["accepted"])
+
+    def test_the_gate_keeps_the_moves_for_the_end_game(self):
+        tried = {g: sum(t for t, _ in self.run_path(path_gate=g)[2]["path_moves"].values())
+                 for g in (1.0, 0.5, 0.05, 0.0)}
+        self.assertGreater(tried[1.0], tried[0.05])
+        self.assertGreater(tried[0.05], 0)                  # it does open late in the run
+        # more than this fraction of the edges is never realized here, so nothing passes a small gate
+        self.assertEqual(self.run_path(self.HARD_S, self.HARD_T, path_gate=0.2)[2]["path_moves"],
+                         self.run_path(self.HARD_S, self.HARD_T, **self.OFF)[2]["path_moves"])
+        self.assertEqual(tried[0.0], 0)
+
+    def test_the_default_gate_keeps_the_moves_from_a_hopeless_run(self):
+        _, _, info = pssa.find_embedding(self.HARD_S, self.HARD_T, random_seed=1, steps=20000,
+                                         return_faulty=True, return_info=True)
+        for name in self.NAMES:
+            self.assertEqual(info["path_moves"][name], (0, 0))
+
+    def test_the_pool_fraction_limits_retract(self):
+        _, _, info = self.run_path(**self.only("retract"), pool=(0, 0))
+        self.assertGreater(info["path_moves"]["retract"][0], 0)
+        self.assertEqual(info["path_moves"]["retract"][1], 0)
+        _, _, info = self.run_path(**self.only("retract"), pool=(1, 1))
+        self.assertGreater(info["path_moves"]["retract"][1], 0)
+
+    def test_expand_honors_path_depth(self):
+        # early on, with plenty of free nodes, a path through at most one of them links far fewer edges
+        # than one through eight (summed over seeds: a single run accepts only a few dozen)
+        acc = {d: sum(self.run_path(**self.only("expand"), steps=500, path_depth=d, random_seed=seed,
+                                    shrink_phase=False)[2]["path_moves"]["expand"][1] for seed in range(1, 9))
+               for d in (1, 8)}
+        self.assertGreater(acc[8], 0)
+        self.assertLess(acc[1], 0.8 * acc[8])
+
+    def test_parameters_reach_the_annealer(self):
+        base = self.run_path()[2]["path_moves"]
+        for kw in (dict(path_depth=1), dict(path_depth=8), dict(steiner_roots=1), dict(steiner_roots=8),
+                   dict(pool=(0.5, 0.5)), dict(p_steiner=(0.1, 0.1)), dict(p_expand=(0.1, 0.1)),
+                   dict(p_retract=(0.1, 0.1))):
+            with self.subTest(**kw):
+                self.assertNotEqual(self.run_path(**kw)[2]["path_moves"], base)
+
+    def test_ramps_run_from_start_to_end(self):
+        up = self.run_path(**dict(self.OFF, p_retract=(0, 0.2)))[2]["path_moves"]["retract"][0]
+        down = self.run_path(**dict(self.OFF, p_retract=(0.2, 0)))[2]["path_moves"]["retract"][0]
+        flat = self.run_path(**dict(self.OFF, p_retract=(0.1, 0.1)))[2]["path_moves"]["retract"][0]
+        for n in (up, down):
+            self.assertAlmostEqual(n, flat, delta=0.25 * flat)      # the same mean rate either way
+        self.assertGreater(up, 0)
+        self.assertGreater(down, 0)
+
+    def test_moves_with_a_stretched_schedule_and_shrink(self):
+        S, T = nx.random_regular_graph(3, 30, seed=3), dwave.graphs.pegasus_graph(3)
+        chains, ok, info = pssa.find_embedding(S, T, random_seed=1, steps_per_node=0, timeout=1.0,
+                                               shrink_steps_per_node=200, path_gate=1.0,
+                                               return_faulty=True, return_info=True)
+        self.assertEqual(self.assertValidChains(chains, S, T), info["embedded"])
+        self.assertGreater(sum(t for t, _ in info["path_moves"].values()), 0)
+
+    def test_bad_parameters(self):
+        for bad in (dict(p_retract=(1.5, 0)), dict(p_expand=(0, -0.1)), dict(p_steiner=(0.2, float("nan"))),
+                    dict(pool=(2, 0)), dict(pool=(0, -1)), dict(pool=(float("nan"), 0)),
+                    dict(p_retract=(0.5, 0), p_expand=(0.5, 0), p_steiner=(0.1, 0)),      # sums to more than 1
+                    dict(p_retract=(0, 0.5), p_expand=(0, 0.5), p_steiner=(0, 0.1)),
+                    dict(path_depth=0), dict(steiner_roots=0), dict(path_gate=-0.1), dict(path_gate=float("nan"))):
+            with self.subTest(**bad):
+                with self.assertRaises(ValueError):
+                    self.run_path(**bad)
+
+    def test_wrong_number_of_values(self):
+        for name in ("p_retract", "p_expand", "p_steiner", "pool"):
+            for bad in ((0.1,), (0.1, 0.1, 0.1)):
+                with self.subTest(name=name, values=len(bad)):
+                    with self.assertRaises((TypeError, ValueError)):
+                        self.run_path(**{name: bad})
 
 
 if __name__ == "__main__":
