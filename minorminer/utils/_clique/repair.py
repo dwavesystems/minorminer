@@ -85,7 +85,7 @@ def broken_pairs(grid: Grid, chains: Sequence[Chain]) -> set[Pair]:
     Returns:
         The broken pairs ``(i, j)``, ``i < j``, as indices into ``chains``.
     """
-    nodes_by_chain = [chain_nodes(chain) for chain in chains]
+    nodes_by_chain = list(map(chain_nodes, chains))
     chain_of = {node: index for index, nodes in enumerate(nodes_by_chain) for node in nodes}
 
     suspects = set()
@@ -139,7 +139,7 @@ def repair_chains(
     if not broken:
         return RepairResult(dict(enumerate(chains)), {})
 
-    nodes_by_chain = [chain_nodes(chain) for chain in chains]
+    nodes_by_chain = list(map(chain_nodes, chains))
     pairs_fixed_by = _candidate_fixes(grid, nodes_by_chain, broken, max_interchain_bridge_nodes)
     chosen, fixed = _greedy_cover(pairs_fixed_by, broken)
     dropped = _drop_residual(broken - fixed)
@@ -320,5 +320,6 @@ def _drop_residual(residual: set[Pair]) -> set[int]:
             degree[j] += 1
         victim = max(degree, key=lambda index: (degree[index], -index))
         dropped.add(victim)
+        # victim is in at least one remaining pair (it has degree >= 1), so remaining shrinks
         remaining = {pair for pair in remaining if victim not in pair}
     return dropped
