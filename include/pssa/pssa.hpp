@@ -67,7 +67,7 @@ struct pssa_parameters {
     bool terminal_search = true;
     uint64_t seed = 1;
     std::vector<std::vector<int>> target_partition;
-    bool forest_guide = true;
+    bool forest_guide = false;
 
     // Deadline and cancellation, checked every `check_every` steps (never inside a step, so the
     // state is a valid embedding-in-progress whenever a phase stops).  The clock is read at the same

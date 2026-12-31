@@ -221,7 +221,7 @@ def topology_partition(T):
 
 def find_embedding(S, T, *, partition=None, random_seed=None, steps=None, steps_per_node=500,
                    temp=(1, 0.05), degree_weighted=True, p_any=(0.095, 0.487), 
-                   p_swap=(0.25, 0.5), terminal_search=True, forest_guide=True, timeout=None,
+                   p_swap=(0.25, 0.5), terminal_search=True, forest_guide=False, timeout=None,
                    shrink_phase=True, shrink_steps_per_node=100, shrink_temp=(160, 2),
                    shrink_p_release=.3, p_retract=(0.05, 0.05), p_expand=(0.05, 0.05),
                    p_steiner=(0.02, 0.02), pool=(0.15, 0.15), path_depth=4, steiner_roots=3,
@@ -295,7 +295,7 @@ def find_embedding(S, T, *, partition=None, random_seed=None, steps=None, steps_
         shrink_p_release (double, optional, default=.3):
             Probability that a target node is discarded from a chain
 
-        forest_guide (bool, optional, default=True):
+        forest_guide (bool, optional, default=False):
             Use a random spanning forest of each part as the guide; if False,
             use every coupler inside a part.
 
