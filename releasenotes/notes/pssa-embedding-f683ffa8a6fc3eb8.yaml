@@ -1,0 +1,6 @@
+---
+features:
+  - |
+    Add ``minorminer.pssa``, a minor-embedding heuristic based on probabilistic
+    swap-shift annealing, per https://arxiv.org/pdf/2004.03819 specialized for
+    our qubit topologies.
