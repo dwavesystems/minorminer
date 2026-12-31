@@ -37,6 +37,9 @@ if TYPE_CHECKING:
     from minorminer.utils._clique.chain import Chain
     from minorminer.utils._clique.grid import Grid, Node
 
+
+__all__ = ["RepairResult", "broken_pairs", "repair_chains"]
+
 Pair = tuple[int, int]  # chain indices (i, j), i < j
 Fix = tuple[tuple["Node", int], ...]  # placements (node, chain index)
 
